@@ -93,6 +93,7 @@ _ZH: dict[str, str] = {
     "reason.ecc_max": "離心率 {value:.2f} > 上限 {limit}",
     "reason.bkg_high": "背景 {value:.0f} > {limit:.0f}",
     "reason.saturated_max": "飽和比例 {value:.4f} > 上限 {limit}",
+    "reason.trail_max": "星點拖尾 {value:.2f} > 上限 {limit}",
 
     "group.filter": "濾鏡 {value}",
     "group.no_filter": "無濾鏡",
@@ -382,6 +383,8 @@ _ZH: dict[str, str] = {
     "info.rank_value": "第 {r} 名／共 {n} 張",
     "info.group": "分組",
     "info.reasons": "原因",
+    "info.trail": "星點拖尾",
+    "info.trail_value": "{v:.2f}（上限 {limit}；正常約 1.1～1.3）",
     "info.breakdown": "分數拆解",
     "info.breakdown_row": "範本的 {pct:.0f}% × 權重 {w:.0f}% → {pts:.1f} 分（扣 {lost:.1f}）",
     "info.total": "合計",
@@ -473,6 +476,7 @@ _EN: dict[str, str] = {
     "reason.ecc_max": "Eccentricity {value:.2f} > max {limit}",
     "reason.bkg_high": "Background {value:.0f} > {limit:.0f}",
     "reason.saturated_max": "Saturated fraction {value:.4f} > max {limit}",
+    "reason.trail_max": "Star trails {value:.2f} > max {limit}",
 
     "group.filter": "Filter {value}",
     "group.no_filter": "No filter",
@@ -783,6 +787,8 @@ _EN: dict[str, str] = {
     "info.rank_value": "{r} of {n}",
     "info.group": "Group",
     "info.reasons": "Reasons",
+    "info.trail": "Star trails",
+    "info.trail_value": "{v:.2f} (max {limit}; normal is about 1.1–1.3)",
     "info.breakdown": "Score Breakdown",
     "info.breakdown_row": "{pct:.0f}% of reference × weight {w:.0f}% → {pts:.1f} pts (−{lost:.1f})",
     "info.total": "Total",

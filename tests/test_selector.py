@@ -805,3 +805,36 @@ def test_field_analysis_finds_tilt(tmp_path: Path):
     assert flat.tilt < 10 and abs(flat.curvature) < 10 and flat.corner_pattern() is None
     both = combine([result, flat])
     assert both.n_frames == 2 and both.cells[0][0] is not None
+
+
+def test_measure_star_trail(tmp_path: Path):
+    """星核圓、旁邊一條淡尾巴：離心率看不出來，拖尾要看得出來。"""
+    normal = measure(write_fits(tmp_path / "n.fits", make_star_field(seed=3)))
+    tailed = measure(write_fits(tmp_path / "t.fits", make_star_field(seed=3, tail=14)))
+    assert normal.trail is not None and normal.trail < 1.4
+    assert tailed.trail is not None and tailed.trail > 2.0
+
+
+def test_trail_rejects_even_when_whole_batch_trails(tmp_path: Path):
+    """拖尾是絕對上限：整批都拖尾、分數都很高，還是要淘汰；舊報表沒有拖尾值就不判斷。"""
+    import dataclasses
+
+    from astro_light_selector.report import read_csv, write_csv
+    from astro_light_selector.scoring import ScoreConfig
+    from astro_light_selector.selector import select_by_score
+
+    frames = [dataclasses.replace(f, trail=2.5) for f in _synthetic_frames(10)]
+    decisions, _ = select_by_score(frames, ScoreConfig())
+    assert not any(d.keep for d in decisions)
+    assert all(any(r.code == "trail_max" for r in d.reasons) for d in decisions)
+    assert any(d.keep for d in select_by_score(frames, ScoreConfig(max_trail=None))[0])  # 關掉就照分數
+
+    unknown = [dataclasses.replace(f, trail=None) for f in frames]
+    assert not any(r.code == "trail_max" for d in select_by_score(unknown, ScoreConfig())[0] for r in d.reasons)
+    th = Thresholds()
+    assert all(any(r.code == "trail_max" for r in d.reasons) for d in select(frames, th))
+
+    # 報表存讀拖尾值
+    frames = [dataclasses.replace(f, file=str(tmp_path / f"{f.file}.fits")) for f in frames]
+    write_csv(select_by_score(frames, ScoreConfig())[0], tmp_path / "r.csv", tmp_path)
+    assert [f.trail for f in read_csv(tmp_path / "r.csv", tmp_path)] == [2.5] * 10

@@ -16,6 +16,7 @@ def make_star_field(
     background: float = 800.0,
     noise: float = 15.0,
     seed: int = 0,
+    tail: int = 0,             # >0 表示星核旁多一條這麼長（像素）的淡尾巴（赤道儀中途跳一下）
 ) -> np.ndarray:
     rng = np.random.default_rng(seed)
     h, w = shape
@@ -28,13 +29,20 @@ def make_star_field(
     ys_c = rng.uniform(10, h - 10, n_stars)
     amps = rng.uniform(300, 8000, n_stars)
     for x0, y0, a in zip(xs_c, ys_c, amps):
-        x_lo, x_hi = int(max(x0 - 15, 0)), int(min(x0 + 16, w))
-        y_lo, y_hi = int(max(y0 - 15, 0)), int(min(y0 + 16, h))
+        half = 15 + tail
+        x_lo, x_hi = int(max(x0 - half, 0)), int(min(x0 + half + 1, w))
+        y_lo, y_hi = int(max(y0 - half, 0)), int(min(y0 + half + 1, h))
         xx = xs[y_lo:y_hi, x_lo:x_hi]
         yy = ys[y_lo:y_hi, x_lo:x_hi]
         img[y_lo:y_hi, x_lo:x_hi] += a * np.exp(
             -((xx - x0) ** 2) / (2 * sx**2) - ((yy - y0) ** 2) / (2 * sy**2)
         )
+        # 尾巴：沿斜線每一格放一顆暗很多的星，大部分的光還是在星核
+        for k in range(1, tail + 1):
+            tx, ty = x0 + 0.8 * k, y0 + 0.6 * k
+            img[y_lo:y_hi, x_lo:x_hi] += 0.06 * a * np.exp(
+                -((xx - tx) ** 2 + (yy - ty) ** 2) / (2 * sigma**2)
+            )
 
     img += rng.normal(0, noise, shape)
     return np.clip(img, 0, 65535).astype(np.uint16)

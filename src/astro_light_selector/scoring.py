@@ -24,6 +24,9 @@ from .metrics import FrameMetrics
 
 METRICS = ("fwhm", "eccentricity", "n_stars", "background", "snr")
 # 建議權重：用 NGC7635 對照肉眼挑片調出來的。SNR 預設 0（0.4 新增，不改變原本的結果），使用者可自己打開
+# 星點拖尾的上限（metrics.star_trail）：超過就淘汰，不跟同組比，整批都拖尾也抓得到。
+# 用 10 組實拍約 1,100 張定的：正常片 1.1～1.4，單眼配鏡頭到 1.6，有拖尾的 1.6～5
+DEFAULT_MAX_TRAIL = 1.6
 DEFAULT_WEIGHTS = {"fwhm": 0.35, "eccentricity": 0.30, "n_stars": 0.20, "background": 0.15, "snr": 0.0}
 
 
@@ -38,6 +41,7 @@ class ScoreConfig:
     weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
     min_score: float | None = None   # 直接指定 keep 門檻（0~100）
     keep_best: float | None = None   # 只留能評分的影像中分數最高的這個比例（0~1]
+    max_trail: float | None = DEFAULT_MAX_TRAIL   # 星點拖尾上限；None = 不檢查
 
 
 @dataclass

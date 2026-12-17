@@ -14,7 +14,7 @@ from .field import FieldResult
 from .i18n import tr
 from .plot import DARK
 from .preview import Preview
-from .scoring import METRICS, ScoreResult
+from .scoring import DEFAULT_MAX_TRAIL, METRICS, ScoreResult
 from .selector import Decision
 
 # 指標顯示的格式與單位
@@ -110,6 +110,9 @@ def info_lines(d: Decision, result: ScoreResult | None, weights: dict[str, float
         row(tr("info.group"), d.group)
     if d.reasons:
         row(tr("info.reasons"), "; ".join(str(r) for r in d.reasons), "" if d.keep else "bad")
+    if m.trail is not None:
+        over = DEFAULT_MAX_TRAIL is not None and m.trail > DEFAULT_MAX_TRAIL
+        row(tr("info.trail"), tr("info.trail_value", v=m.trail, limit=DEFAULT_MAX_TRAIL), "bad" if over else "")
 
     # ---- 分數拆解：每個指標跟範本比幾 %、乘上權重拿幾分、扣幾分
     head(tr("info.breakdown"))

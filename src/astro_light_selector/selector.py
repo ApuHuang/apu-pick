@@ -8,7 +8,7 @@ import numpy as np
 
 from .i18n import tr, tr_error, tr_metric
 from .metrics import FrameMetrics
-from .scoring import ScoreConfig, ScoreResult, score_frames
+from .scoring import DEFAULT_MAX_TRAIL, ScoreConfig, ScoreResult, score_frames
 
 
 @dataclass
@@ -30,6 +30,7 @@ class Thresholds:
     min_stars: int | None = 20
     max_eccentricity: float | None = 0.7
     max_saturated_frac: float | None = None
+    max_trail: float | None = DEFAULT_MAX_TRAIL
     # 是否把讀取/偵測失敗的影像視為 reject
     reject_errors: bool = True
 
@@ -94,6 +95,13 @@ def _lower_limit(values: list[float | None], k: float,
     return float(np.median(arr) - k * _spread(arr, rel_floor, abs_floor))
 
 
+def _trail_reason(f: FrameMetrics, limit: float | None) -> Reason | None:
+    """星點拖尾超過上限。舊報表沒有這個值（None）就不判斷。"""
+    if limit is None or f.trail is None or not np.isfinite(f.trail) or f.trail <= limit:
+        return None
+    return Reason("trail_max", {"value": f.trail, "limit": limit})
+
+
 def select(frames: list[FrameMetrics], th: Thresholds) -> list[Decision]:
     """對整批影像做挑片。相對門檻只用成功量測的影像來計算統計。"""
     ok = [f for f in frames if f.error is None]
@@ -133,6 +141,8 @@ def select(frames: list[FrameMetrics], th: Thresholds) -> list[Decision]:
             reasons.append(Reason("ecc_max", {"value": f.eccentricity, "limit": th.max_eccentricity}))
         if th.max_saturated_frac is not None and f.saturated_frac > th.max_saturated_frac:
             reasons.append(Reason("saturated_max", {"value": f.saturated_frac, "limit": th.max_saturated_frac}))
+        if (trail := _trail_reason(f, th.max_trail)) is not None:
+            reasons.append(trail)
 
         decisions.append(Decision(f, keep=not reasons, reasons=reasons))
     return decisions
@@ -164,5 +174,7 @@ def select_by_score(frames: list[FrameMetrics],
                                             "metric": worst, "ratio": comp[worst]})]
         else:
             reasons = []
+        if (trail := _trail_reason(f, cfg.max_trail)) is not None:
+            reasons.append(trail)
         decisions.append(Decision(f, keep=not reasons, reasons=reasons, score=sc))
     return decisions, result

@@ -18,12 +18,12 @@ COLUMNS = [
     "background", "noise", "snr", "saturated_frac",
     "exposure", "filter", "date_obs", "group", "error", "override",
     "altitude", "moon_alt", "moon_sep", "moon_illum",
-    "iso", "gain", "camera",
+    "iso", "gain", "camera", "trail",
 ]
 FLOAT_COLUMNS = ("fwhm", "eccentricity", "background", "noise", "snr", "saturated_frac",
-                 "altitude", "moon_alt", "moon_sep", "moon_illum")
+                 "altitude", "moon_alt", "moon_sep", "moon_illum", "trail")
 # 之後版本加的數字欄位；舊報表沒有就是 None
-OPTIONAL_NUMBERS = ("altitude", "moon_alt", "moon_sep", "moon_illum", "iso", "gain")
+OPTIONAL_NUMBERS = ("altitude", "moon_alt", "moon_sep", "moon_illum", "iso", "gain", "trail")
 
 
 def read_csv(path: Path, folder: Path) -> list[FrameMetrics]:

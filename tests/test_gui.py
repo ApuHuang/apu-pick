@@ -101,11 +101,12 @@ def test_gui_measure_adjust_move_restore(tmp_path: Path, make_app, dialogs):
     app.only_reject_var.set(True)
     assert len(app.tree.get_children()) == 3
 
-    # 改成最低分數 0：量得出來的都變 keep，畫面在延遲後自動更新
+    # 改成最低分數 0：量得出來的都變 keep（只剩星點拖尾的絕對上限），畫面在延遲後自動更新
     app.method_var.set("min_score")
     app.min_score_var.set("0")
     _pump(root, lambda: app._apply_job is None)
-    assert all(d.keep for d in app.selection.decisions if d.metrics.error is None)
+    kept = {Path(d.metrics.file).name for d in app.selection.decisions if d.keep}
+    assert kept == {p.name for p in files["good"]} | {"bad_seeing.fits", "bad_cloud.fits"}
 
     # 改回自動門檻後搬移
     app.method_var.set("auto")

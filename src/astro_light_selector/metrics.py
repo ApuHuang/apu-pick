@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from astropy.io import fits
 from astropy.stats import sigma_clipped_stats
-from scipy.ndimage import uniform_filter
+from scipy.ndimage import label, uniform_filter
 from scipy.optimize import least_squares
 from photutils.detection import IRAFStarFinder
 
@@ -43,6 +43,11 @@ MIN_SIGMA = 0.3
 # 擬合用的切片半寬（像素）
 CUTOUT_HALF = 10
 SIGMA_TO_FWHM = 2.3548
+# 拖尾：星核旁邊多一條淡尾巴（赤道儀中途跳一下、導星短暫跑掉）。大部分時間星點沒動，星核又亮又圓，
+# Gaussian 擬合只跟著星核走，FWHM 和離心率都正常；改看星點「高於背景 1σ 的連通範圍」的形狀
+TRAIL_HALF = 30        # 看星點周圍多大（像素，super-pixel 之後）
+TRAIL_STARS = 50       # 取最亮的幾顆
+MIN_TRAIL_STARS = 10   # 量得到的星不到這麼多就不算
 
 
 @dataclass
@@ -69,6 +74,8 @@ class FrameMetrics:
     gain: float | None = None          # 天文相機的 GAIN
     # 0.6 新增：依參數整理資料夾用
     camera: str | None = None          # 相機型號（FITS 的 INSTRUME；RAW 從 EXIF 讀）
+    # 1.0 新增：亮星連通範圍的長短軸比中位數（1 = 圓；正常約 1.1～1.3，有拖尾 2 以上）；量不到是 None
+    trail: float | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -201,6 +208,36 @@ def find_stars(sub: np.ndarray, noise: float, sat_level: float):
     return sources if len(sources) else None
 
 
+def star_trail(sub: np.ndarray, noise: float, sources) -> float | None:
+    """星點拖尾：最亮的幾顆星「高於背景 1σ 的連通範圍」長短軸比的中位數。sources 要已照亮度由亮到暗排好。
+
+    碰到框邊的不算：跟旁邊的星或星雲連成一片，或整條拖線長到框不住（那種離心率本來就抓得到）。
+    """
+    smooth = uniform_filter(sub, size=3)
+    h, w = sub.shape
+    r = TRAIL_HALF
+    ratios: list[float] = []
+    for row in sources[:300]:
+        if len(ratios) >= TRAIL_STARS:
+            break
+        x, y = int(round(row["x_centroid"])), int(round(row["y_centroid"]))
+        if not (r <= x < w - r and r <= y < h - r):
+            continue
+        lab, _ = label(smooth[y - r:y + r + 1, x - r:x + r + 1] > noise)
+        k = lab[r, r]
+        if k == 0:
+            continue
+        mask = lab == k
+        if mask[0].any() or mask[-1].any() or mask[:, 0].any() or mask[:, -1].any():
+            continue
+        ys, xs = np.nonzero(mask)
+        if len(xs) < 5:
+            continue
+        small, big = np.linalg.eigvalsh(np.cov(np.vstack([xs, ys])))
+        ratios.append(float(np.sqrt(big / max(small, 1e-6))))
+    return float(np.median(ratios)) if len(ratios) >= MIN_TRAIL_STARS else None
+
+
 def _number(header: fits.Header, *keys: str) -> float | None:
     for key in keys:
         try:
@@ -292,5 +329,6 @@ def _measure(data: np.ndarray, header: fits.Header, base: dict) -> FrameMetrics:
         fwhm=float(np.median(fwhms)) * scale,
         eccentricity=float(np.median(eccs)),
         snr=float(np.median(peaks)) / float(bkg_std),
+        trail=star_trail(sub, float(bkg_std), sources),
     )
     return FrameMetrics(**base)
