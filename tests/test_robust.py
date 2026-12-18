@@ -127,3 +127,25 @@ def test_saturated_fraction_uses_the_real_limit(tmp_path: Path):
     """16-bit 沒寫 BITDEPTH：飽和值是 65535，不是「這張最亮的那個值」（那樣每張都會有幾個飽和像素）。"""
     m = metrics.measure(write_fits(tmp_path / "a.fits", make_star_field(seed=1)))
     assert m.error is None and m.saturated_frac == 0.0
+
+
+def test_measure_falls_back_to_one_process_when_workers_cannot_start(tmp_path: Path, monkeypatch):
+    """防毒軟體擋下、程式開著時資料夾被覆蓋：開不出子行程（存取被拒）也要量完，不能整批失敗。"""
+    files = [write_fits(tmp_path / f"light_{i}.fits", make_star_field(seed=i)) for i in range(3)]
+
+    class Denied:
+        def __init__(self, *a, **kw):
+            pass
+
+        def submit(self, *a, **kw):
+            raise PermissionError(13, "存取被拒")
+
+        def shutdown(self, *a, **kw):
+            pass
+
+    monkeypatch.setattr(pipeline, "ProcessPoolExecutor", Denied)
+    seen: list[OSError] = []
+    got = pipeline.measure_files(files, workers=4, on_single=seen.append)
+    assert [Path(m.file).name for m in got] == [p.name for p in files]
+    assert all(m.error is None for m in got)
+    assert len(seen) == 1 and isinstance(seen[0], PermissionError)

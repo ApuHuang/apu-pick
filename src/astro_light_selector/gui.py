@@ -160,6 +160,7 @@ class PickView(tk.Frame):
         self.frames: list[FrameMetrics] = []
         self.selection: Selection | None = None
         self.worker: threading.Thread | None = None
+        self._single_note = False   # 這次量測開不出子行程、改成一張一張量（量完狀態列補一句）
         self.cancel = threading.Event()
         self.events: queue.Queue = queue.Queue()
         self._apply_job: str | None = None
@@ -1342,6 +1343,7 @@ class PickView(tk.Frame):
     def _run_measure(self, files: list[Path], home_of: dict[str, str], kind: str) -> None:
         """在背景量測，量完送出 (kind, 結果)：measured 是整批重量，watched 是監看到的新檔案。"""
         self.cancel.clear()
+        self._single_note = False
         self.progress.configure(value=0, maximum=len(files))
         self._started = time.monotonic()
         self.worker = threading.Thread(target=self._measure_worker,
@@ -1352,13 +1354,24 @@ class PickView(tk.Frame):
     def _measure_worker(self, files: list[Path], home_of: dict[str, str], workers: int, kind: str) -> None:
         try:
             frames = measure_files(files, workers, cancel=self.cancel, home_of=home_of,
-                                   progress=lambda i, n, m: self.events.put(("progress", i, n, m)))
+                                   progress=lambda i, n, m: self.events.put(("progress", i, n, m)),
+                                   on_single=self._on_single)
             self.events.put((kind, frames))
         except Cancelled as stopped:
             self.events.put(("cancelled", stopped.partial))
         except Exception:  # noqa: BLE001
             errorlog.write(traceback.format_exc())
             self.events.put(("error", traceback.format_exc()))
+
+    def _on_single(self, exc: OSError) -> None:
+        """背景執行緒：開不出子行程，改成一張一張量。記進 error.log，量完的狀態列補一句。"""
+        errorlog.write("".join(traceback.format_exception(exc)))
+        self._single_note = True
+
+    def _done_note(self) -> str:
+        note = tr("gui.status.single_process") if self._single_note else ""
+        self._single_note = False
+        return note
 
     def _stop(self) -> None:
         self.cancel.set()
@@ -1470,10 +1483,11 @@ class PickView(tk.Frame):
             self._merge_frames(new)
             latest = max(new, key=lambda m: (m.date_obs or "", m.file))
             n, name, total = len(new), Path(latest.file).name, len(self.frames)
+            note = self._done_note()
             if kind == "watched":
-                self._status(lambda: tr("gui.status.watch_added", n=n, name=name, total=total))
+                self._status(lambda: tr("gui.status.watch_added", n=n, name=name, total=total) + note)
             else:
-                self._status(lambda: tr("gui.status.added", n=n, total=total))
+                self._status(lambda: tr("gui.status.added", n=n, total=total) + note)
             self._update_buttons()
         elif kind == "measured":
             self.worker = None
@@ -1482,9 +1496,10 @@ class PickView(tk.Frame):
             self._save_report()
             took = (time.monotonic() - self._started) / 60
             n, errors = len(self.frames), sum(1 for f in self.frames if f.error)
+            note = self._done_note()
             self._status(lambda: tr("gui.status.done", n=n, m=took)
                          + (tr("gui.status.done_errors", n=errors) if errors else "")
-                         + tr("gui.status.done_saved", report=REPORT_NAME))
+                         + tr("gui.status.done_saved", report=REPORT_NAME) + note)
             self._update_buttons()
         elif kind == "cancelled":
             self.worker = None

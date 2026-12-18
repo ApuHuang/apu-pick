@@ -160,11 +160,13 @@ def restore_files(folder: Path, reject_dir: Path | None, recursive: bool = False
 
 def measure_files(files: list[Path], workers: int = 1, progress: ProgressFn | None = None,
                   cancel: threading.Event | None = None,
-                  home_of: dict[str, str] | None = None) -> list[FrameMetrics]:
+                  home_of: dict[str, str] | None = None,
+                  on_single: Callable[[OSError], None] | None = None) -> list[FrameMetrics]:
     """量測每個檔案，結果照 files 的順序回傳。
 
     progress(已完成張數, 總張數, 結果) 每量完一張呼叫一次；cancel 被設起來就丟 Cancelled。
     home_of 裡有的檔案，結果的檔名換成原位置（之前被搬去 reject 的）。
+    開不出子行程時改在這個行程一張一張量，並呼叫 on_single(錯誤)。
     """
     home_of = home_of or {}
     n = len(files)
@@ -181,30 +183,40 @@ def measure_files(files: list[Path], workers: int = 1, progress: ProgressFn | No
             raise Cancelled([r for r in results if r is not None])
 
     # 只有一張也放到子行程量：視窗監看時一次常只進來一張，在視窗的行程裡量會讓介面卡住
-    if workers > 1:
-        broken = False
-        ex = ProcessPoolExecutor(max_workers=min(workers, n))
+    if workers > 1 and n > 0:
         try:
-            futures = {ex.submit(measure, f): i for i, f in enumerate(files)}
-            for fut in as_completed(futures):
-                check_cancel()
-                i = futures[fut]
-                try:
-                    done(i, fut.result())
-                except BrokenProcessPool:
-                    broken = True  # 有一張讓子行程整個當掉，其他還沒量完的也一起失敗：下面一張一張重來
-                    break
-                except Exception as exc:  # noqa: BLE001  measure 自己不丟例外，這裡只是保險
-                    done(i, _failed(files[i], f"measure_failed:{type(exc).__name__}: {exc}"))
-        finally:
-            ex.shutdown(wait=True, cancel_futures=True)
-        if broken:
-            _measure_one_by_one(files, results, done, check_cancel)
-    else:
-        for i, f in enumerate(files):
+            if _measure_in_pool(files, min(workers, n), results, done, check_cancel):
+                _measure_one_by_one(files, results, done, check_cancel)
+        except OSError as exc:
+            # 開不出子行程（Windows「存取被拒」：防毒擋下、程式開著時資料夾被覆蓋或搬走…）：
+            # 改在這個行程把還沒量的量完，慢但量得完；已經量好的留著
+            if on_single is not None:
+                on_single(exc)
+    for i, f in enumerate(files):
+        if results[i] is None:
             check_cancel()
             done(i, measure(f))
     return results  # type: ignore[return-value]
+
+
+def _measure_in_pool(files: list[Path], workers: int, results: list[FrameMetrics | None],
+                     done: Callable[[int, FrameMetrics], None], check_cancel: Callable[[], None]) -> bool:
+    """多核心量測；回傳 True 表示有子行程當掉，還沒量完的要一張一張重來。開不出子行程時丟 OSError。"""
+    ex = ProcessPoolExecutor(max_workers=workers)
+    try:
+        futures = {ex.submit(measure, f): i for i, f in enumerate(files)}
+        for fut in as_completed(futures):
+            check_cancel()
+            i = futures[fut]
+            try:
+                done(i, fut.result())
+            except BrokenProcessPool:
+                return True  # 有一張讓子行程整個當掉，其他還沒量完的也一起失敗
+            except Exception as exc:  # noqa: BLE001  measure 自己不丟例外，這裡只是保險
+                done(i, _failed(files[i], f"measure_failed:{type(exc).__name__}: {exc}"))
+    finally:
+        ex.shutdown(wait=True, cancel_futures=True)
+    return False
 
 
 def _measure_one_by_one(files: list[Path], results: list[FrameMetrics | None],
