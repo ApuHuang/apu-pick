@@ -153,9 +153,15 @@ def test_gui_switch_language_keeps_results(tmp_path: Path, make_app, isolated_se
     _pump(root, lambda: app.selection is not None and not app.is_busy())
     n_reject = sum(not d.keep for d in app.selection.decisions)
     assert f"淘汰 {n_reject}" in app.summary_var.get()
+    app.nb.select(1)
+    chosen = app.tree.get_children()[2]
+    app.tree.selection_set(chosen)
+    root.update()
 
     app._set_language("en")
     _pump(root, lambda: i18n.get_language() == "en" and app.measure_btn.winfo_exists())
+    # 留在原本那一頁、選著原本那一張
+    assert app.nb.index("current") == 1 and app.rail.current == 1 and app.tree.selection() == (chosen,)
     # 結果沒丟，文字全換成英文
     assert len(app.selection.decisions) == len(files["good"]) + len(files["bad"])
     assert f"{n_reject} rejected" in app.summary_var.get()
@@ -308,6 +314,9 @@ def test_gui_preview(tmp_path: Path, make_app):
     _pump(root, lambda: name in app._previews and getattr(app, "_thumb_image", None) is not None)
     assert app.preview_title.cget("text") == name
     assert app.preview_closeup.cget("image")
+    app.preview_title.configure(text="W" * 200)  # 很長的檔名換行之後，每一行都要放得下
+    root.update_idletasks()
+    assert app.preview_title.winfo_reqwidth() <= app._preview_shown
 
     # 搬到淘汰片資料夾的片也要看得到
     app._move()
@@ -723,7 +732,7 @@ def test_field_grid_and_quad(tmp_path: Path, make_app, isolated_settings: Path):
 
     import numpy as np
 
-    from astro_light_selector import detail
+    from astro_light_selector import detail, detail_plot
     from astro_light_selector.field import TILE, analyze_frame
 
     from .synth import make_star_field, write_fits
@@ -742,10 +751,220 @@ def test_field_grid_and_quad(tmp_path: Path, make_app, isolated_settings: Path):
 
     app = make_app(tmp_path)
     for view in ("grid", "quad"):
-        detail.draw_field(app.field_fig, result, "", view)
+        detail_plot.draw_field(app.field_fig, result, "", view)
         app.field_canvas.draw()
         assert len(app.field_fig.axes) == 1
     assert "九宮格" in "".join(line for line, _ in detail.field_lines(result, "grid"))
     assert "四邊形" in "".join(line for line, _ in detail.field_lines(result, "quad"))
     app.field_view_var.set("quad")
     assert json.loads((isolated_settings / "settings.json").read_text(encoding="utf-8"))["field_view"] == "quad"
+
+
+def _press_key(widget: tk.Misc, sequence: str) -> bool:
+    """這個元件有沒有綁這個按鍵（測試的視窗是隱藏的，拿不到鍵盤焦點，沒辦法真的送按鍵）。"""
+    return bool(widget.bind(sequence))
+
+
+def test_gui_welcome_and_rail_follow_progress(tmp_path: Path, make_app):
+    """還沒有結果時：步驟欄不能按、說明為什麼；中間的畫面照做到哪一步換說明和按鈕。"""
+    import shutil
+    from types import SimpleNamespace
+
+    from astro_light_selector.i18n import tr
+
+    (tmp_path / "empty").mkdir()
+    app = make_app(tmp_path / "empty")
+    root, rail, welcome = app.root, app.rail, app.welcome
+    assert not rail.enabled and all(tip.text == tr("gui.rail.locked") for tip in rail._tips)
+    rail._press(1)
+    assert app.nb.index("current") == 0
+    assert welcome.progress is None and welcome.button.cget("text") == tr("gui.menu.open")
+
+    # 資料夾裡有影像、還沒量過
+    lights = tmp_path / "lights"
+    make_session(lights, n_good=3)
+    app._set_folder(lights)
+    assert welcome.hint == tr("gui.welcome.ready", n=6) and welcome.button.cget("text") == tr("gui.btn.measure")
+
+    # 量到一半：百分比、進度環、格子跟著走，按鈕變成停止
+    app.worker, app._started = SimpleNamespace(is_alive=lambda: True), time.monotonic() - 20
+    app._update_buttons()
+    app.events.put(("progress", 2, 8, SimpleNamespace(file=str(lights / "light_000.fits"))))
+    _pump(root, lambda: welcome.progress)
+    assert welcome.title == "25%" and welcome.progress == 0.25 and app.progress.lit == 7
+    assert welcome.hint.startswith(tr("gui.welcome.progress", i=2, n=8)) and "約剩" in welcome.hint
+    assert welcome.button.cget("text") == tr("gui.btn.stop") and not rail.enabled
+    # 四捨五入會變成 100%，還沒量完就不能這樣寫
+    app.events.put(("progress", 299, 300, SimpleNamespace(file=str(lights / "light_000.fits"))))
+    _pump(root, lambda: welcome.title != "25%")
+    assert welcome.title == "99%" and app.progress.lit == app.progress.CELLS - 1
+    app.worker = None
+
+    # 量完：步驟欄可以按了
+    app._start_measure()
+    _pump(root, lambda: app.selection is not None and not app.is_busy())
+    assert rail.enabled and not any(tip.text for tip in rail._tips)
+    rail._press(2)
+    root.update()
+    assert app.nb.index("current") == 2 and rail.current == 2
+
+    # 報表裡的檔案一個都不在：當成還沒量，但還是可以按量測
+    other = tmp_path / "other"
+    other.mkdir()
+    shutil.copy(lights / "selection_report.csv", other)
+    shutil.copy(lights / "light_000.fits", other / "renamed.fits")
+    app._set_folder(other)
+    assert app.selection is None and not rail.enabled
+    assert welcome.hint == tr("gui.welcome.ready", n=1) and welcome.button.cget("text") == tr("gui.btn.measure")
+
+
+def test_gui_gauge_and_progress_never_round_to_all_or_nothing(tmp_path: Path, make_app):
+    app = make_app(tmp_path)
+    expected = {(None, 0): "—", (0, 10): "0%", (10, 10): "100%", (203, 296): "69%", (299, 300): "99%",
+                (1, 300): "1%"}
+    for (kept, total), text in expected.items():
+        app.gauge.set(kept, total)
+        assert app.gauge.text == text
+    cells = app.progress.CELLS
+    for (done, total), lit in {(0, 296): 0, (1, 296): 1, (148, 296): cells // 2, (295, 296): cells - 1,
+                               (296, 296): cells, (0, 0): 0}.items():
+        app.progress.set(done, total)
+        assert app.progress.lit == lit
+
+
+def test_gui_every_control_has_a_keyboard_way(tmp_path: Path, make_app):
+    """能點的元件都要能用 Tab 移過去、用鍵盤操作；停用的時候 Tab 要跳過。"""
+    from astro_light_selector import darkroom
+
+    app = make_app(tmp_path)
+    seen = set()
+    for w in _descendants(app):
+        if isinstance(w, darkroom.PanelGroup):
+            seen.add(type(w))
+            assert str(w.header.cget("takefocus")) == "1" and _press_key(w.header, "<space>")
+        for kinds, sequence in (((darkroom.Switch, darkroom.InfoButton), "<space>"),
+                                ((darkroom.Slider, darkroom.Segmented), "<Left>")):
+            if isinstance(w, kinds):
+                seen.add(type(w))
+                assert str(w.cget("takefocus")) == "1" and _press_key(w, sequence), w
+    assert len(seen) == 5
+    for label in (app.update_label, app.version_badge.winfo_children()[0]):
+        assert str(label.cget("takefocus")) == "1" and _press_key(label, "<Return>")
+    for button in app.rail.buttons:
+        assert _press_key(button, "<Return>") and str(button.cget("takefocus")) == "0"  # 還沒有結果，不能按
+
+    # 滑桿：左右鍵一步一步調，到底就停；停用時不動
+    slider = app.sliders["auto"].scale
+    app.pass_var.set(99)
+    slider._nudge(1)
+    assert app.pass_var.get() == 100
+    slider._nudge(1)
+    assert app.pass_var.get() == 100
+    slider._nudge(-1)
+    assert app.pass_var.get() == 99
+    slider.set_enabled(False)
+    slider._nudge(-1)
+    assert app.pass_var.get() == 99 and str(slider.cget("takefocus")) == "0"
+    slider.set_enabled(True)
+
+    # 分段切換：左右鍵換，到底就停
+    pages = next(w for w in _descendants(app) if isinstance(w, darkroom.Segmented) and "hist" in w.labels)
+    pages._step(1)
+    assert app.pane_var.get() == "info"
+    pages._step(-1)
+    pages._step(-1)
+    assert app.pane_var.get() == "preview"
+
+
+def test_gui_list_shortens_names_and_shows_sort(tmp_path: Path, make_app):
+    """檔名開頭都一樣的部分省略；欄位標題標出目前照哪一欄排，重新挑片後照舊。"""
+    files = make_session(tmp_path, n_good=4)
+    names = {}
+    for i, p in enumerate(files["good"] + files["bad"], start=1):
+        new = p.with_name(f"Light_NGC7635_300.0s_Bin1_{i:04d}.fits")
+        p.rename(new)
+        names[new.name] = f"…{i:04d}.fits"
+    app = _measured(make_app, tmp_path)
+    tree = app.tree
+    assert {key: tree.set(key, "file") for key in tree.get_children()} == names  # 完整檔名還是代號
+
+    def arrows() -> dict[str, str]:
+        return {c: tree.heading(c, "text")[-1] for c in tree["columns"] if tree.heading(c, "text")[-1] in "▲▼"}
+
+    assert arrows() == {}
+    app._sort_by("fwhm")
+    values = [float(tree.set(i, "fwhm")) for i in tree.get_children()]
+    assert arrows() == {"fwhm": "▲"} and values == sorted(values)
+    app._sort_by("fwhm")
+    assert arrows() == {"fwhm": "▼"}
+    tree.selection_set(tree.get_children()[0])
+    app._set_override("keep")
+    values = [float(tree.set(i, "fwhm")) for i in tree.get_children()]
+    assert arrows() == {"fwhm": "▼"} and values == sorted(values, reverse=True)
+    app._sort_by("stars")
+    assert arrows() == {"stars": "▲"}
+
+    # 「只看淘汰片」而一張都沒淘汰：寫明沒有，不要留一片空白
+    assert not app.list_empty.winfo_manager()
+    tree.selection_set(tree.get_children())
+    app._set_override("keep")
+    app.only_reject_var.set(True)
+    assert not tree.get_children() and app.list_empty.winfo_manager() == "place"
+    app.only_reject_var.set(False)
+    assert tree.get_children() and not app.list_empty.winfo_manager()
+
+
+def test_gui_panel_width_is_remembered(tmp_path: Path, make_app, isolated_settings: Path):
+    import json
+
+    def saved() -> dict:
+        return json.loads((isolated_settings / "settings.json").read_text(encoding="utf-8"))
+
+    app = make_app(tmp_path)
+    window = {"width": 1600}
+    app.panel_outer.master.winfo_width = lambda: app.px(window["width"])  # 測試的視窗是隱藏的，沒有真的大小
+    app.set_panel_width(500)
+    assert app._panel_shown == 500 and saved()["panel_width"] == 500
+    app.set_panel_width(5000)  # 超出範圍：夾到上限
+    assert saved()["panel_width"] == 760
+    app.set_panel_width(10)
+    assert saved()["panel_width"] == 320
+
+    # 視窗變窄時面板先縮，左邊留 740；視窗放大又回到原本的寬度，記住的也不變
+    app.set_panel_width(500)
+    window["width"] = 1140
+    app._fit_panel()
+    assert app._panel_shown == pytest.approx(400, abs=1) and saved()["panel_width"] == 500
+    window["width"] = 900
+    app._fit_panel()
+    assert app._panel_shown == 320
+    window["width"] = 1600
+    app._fit_panel()
+    assert app._panel_shown == 500
+
+    assert make_app(tmp_path)._panel_wanted == 500  # 下次開起來一樣寬
+    (isolated_settings / "settings.json").write_text('{"panel_width": "很寬"}', encoding="utf-8")
+    assert make_app(tmp_path)._panel_wanted == 320
+
+
+def test_gui_version_menu(tmp_path: Path, make_app, monkeypatch, isolated_settings: Path):
+    """按版號：開關「開啟時檢查新版本」、開下載頁面（Windows 沒有選單列，只有這裡找得到）。"""
+    import json
+
+    from astro_light_selector import gui, update
+    from astro_light_selector.i18n import tr
+
+    shown, opened = [], []
+    monkeypatch.setattr(tk.Menu, "tk_popup", lambda menu, x, y, entry="": shown.append(menu))
+    monkeypatch.setattr(gui.webbrowser, "open", opened.append)
+    monkeypatch.setattr(gui.PickView, "check_for_updates", lambda self: None)  # 不要連網路
+    app = make_app(tmp_path)
+    app._version_menu()
+    menu = shown[0]
+    assert [menu.entrycget(i, "label") for i in (0, 1)] == [tr("gui.menu.check_updates"), tr("gui.menu.releases")]
+    assert app.update_check_var.get() is True
+    menu.invoke(0)
+    settings = json.loads((isolated_settings / "settings.json").read_text(encoding="utf-8"))
+    assert app.update_check_var.get() is False and settings["check_updates"] is False
+    menu.invoke(1)
+    assert opened == [update.RELEASES_URL]

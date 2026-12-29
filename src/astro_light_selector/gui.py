@@ -1,4 +1,5 @@
-"""視窗介面，跟 APU Astro 同一套介面語言：暗房深色主題、頂部列、右側可收合參數面板、底部狀態列。
+"""視窗介面，跟 APU Astro 同一套介面語言：深空儀表板的深色主題、頂部列、左側步驟欄（趨勢圖／清單／門檻細節）、
+右側可收合的參數卡片、底部狀態列。
 
 流程：開啟資料夾 → 量測 → 調門檻（即時更新）→ 搬移淘汰片 / 全部還原。
 啟動：python -m astro_light_selector.gui [資料夾]，或打包好的 APUPick（把資料夾拖到 exe 上也可以）。
@@ -25,11 +26,13 @@ from matplotlib.figure import Figure
 from PIL import Image, ImageTk
 
 from . import __version__, errorlog, update
-from .darkroom import (IS_MAC, Darkroom, Fonts, MetricRow, PanelGroup, ParameterSlider, ParameterToggle, Segmented,
-                       Tooltip, _short_path, dark_title_bar, enable_dpi_awareness, setup_style)
-from .detail import draw_field, draw_histogram, field_lines, histogram_stats, info_lines
-from .field import analyze_frame, combine
-from .grouping import DEFAULT_GROUP_KEYS, EXPOSURE_TOLERANCE, GROUP_KEYS, assign_nights
+from .darkroom import (IS_MAC, Darkroom, EmptySky, Fonts, KeepGauge, MetricRow, PanelGroup, ParameterSlider,
+                       ParameterToggle, ProgressTrack, Segmented, StepRail, Tooltip, _on_keys, _short_path, _trace,
+                       corner_brackets, dark_title_bar, enable_dpi_awareness, setup_style, smooth)
+from .detail import field_lines, histogram_stats, info_lines
+from .detail_plot import draw_field, draw_histogram
+from .field import FIELD_AVERAGE_FRAMES, analyze_frame, combine
+from .grouping import DEFAULT_GROUP_KEYS, EXPOSURE_TOLERANCE, GROUP_KEYS, assign_nights, short_labels
 from .i18n import APP_NAME, APP_SUBTITLE, LANGUAGES, get_language, set_language, tr, tr_metric
 from .metrics import FrameMetrics, is_image
 from .mover import read_move_log
@@ -38,7 +41,7 @@ from .organize import (DEFAULT_ORGANIZE_KEYS, ORGANIZE_KEYS, ORGANIZE_LOG, organ
 from .pipeline import (REJECT_DIR_NAME, REPORT_NAME, Cancelled, Selection, collect_files, decide, frame_key,
                        measure_files, move_files, reject_dir_for, restore_files, should_recurse)
 from .plot import draw_decisions
-from .preview import Preview, closeup, make_preview, thumbnail
+from .preview import Preview, closeup, closeup_box, make_preview, thumbnail
 from .report import (format_duration, kept_exposure, match_frames, read_csv, read_overrides, report_subfolders,
                      score_summary_lines, write_csv)
 from .scoring import DEFAULT_WEIGHTS, METRICS, ScoreConfig
@@ -51,24 +54,22 @@ LOGO = ASSETS / "icon_128.png"
 OPEN_SHORTCUT = "⌘O" if IS_MAC else "Ctrl+O"
 # 清單多選時按住的鍵（Mac 的 Control+點是右鍵）
 MULTI_SELECT_KEY = "⌘" if IS_MAC else "Ctrl"
-# 像場「平均」用最好的幾張保留片
-FIELD_AVERAGE_FRAMES = 5
 # 清單上的快速挑片鍵（K 保留、X 淘汰、A 改回自動）只在沒按修飾鍵時才算：Control、Mac 的 ⌘ / Option、Windows 的 Alt
 MODIFIER_MASK = 0x4 | 0x8 | 0x10 if IS_MAC else 0x4 | 0x20000
 
 
 # 清單欄位：(key, 標題的翻譯代號, 寬度 px, 對齊)
 COLUMNS = [
-    ("file", "gui.col.file", 330, "w"),
+    ("file", "gui.col.file", 330, "w"),  # 實際寬度照檔名長短調，見 _fill_table
     ("folder", "gui.col.folder", 160, "w"),  # 只在包含子資料夾時顯示
     ("result", "gui.col.result", 60, "center"),
     ("score", "gui.col.score", 55, "e"),
     ("fwhm", "gui.col.fwhm", 55, "e"),
-    ("ecc", "gui.col.ecc", 80, "e"),
+    ("ecc", "gui.col.ecc", 60, "e"),
     ("stars", "gui.col.stars", 60, "e"),
-    ("bkg", "gui.col.bkg", 80, "e"),
+    ("bkg", "gui.col.bkg", 60, "e"),
     ("snr", "gui.col.snr", 55, "e"),
-    ("alt", "gui.col.alt", 55, "e"),
+    ("alt", "gui.col.alt", 50, "e"),
     ("moon", "gui.col.moon", 75, "e"),
     ("group", "gui.col.group", 170, "w"),
     ("reason", "gui.col.reason", 360, "w"),
@@ -81,6 +82,18 @@ def default_workers() -> int:
 
 def _fmt(v: float | None, spec: str) -> str:
     return "-" if v is None or v != v else format(v, spec)
+
+
+def common_head(names: list[str]) -> int:
+    """一批檔名開頭共同的部分有幾個字（切在分隔符號後面）；太短就不值得省略，回傳 0。
+
+    拍攝軟體的檔名開頭都一樣（例如 Light_NGC7635_300.0s_Bin1_gain111_），欄寬只放得下開頭時，每一列看起來都相同。
+    """
+    if len(names) < 2:
+        return 0
+    head = os.path.commonprefix(names)
+    cut = max(head.rfind(c) for c in "_- ") + 1
+    return cut if cut >= 12 else 0
 
 
 def _fit(text: str, font, width: int) -> str:
@@ -103,6 +116,23 @@ class DarkToolbar(NavigationToolbar2Tk):
     ttk 按鈕照 clam 主題自己畫，Windows、Mac 長得一樣。
     """
 
+    # 說明換成自己的（跟著介面語言、深色）；調邊距的「Subplots」不放：這裡用自動排版，調了沒作用
+    toolitems = tuple((name, None, image, method) for name, _help, image, method in NavigationToolbar2Tk.toolitems
+                      if name in (None, "Home", "Back", "Forward", "Pan", "Zoom", "Save"))
+
+    def __init__(self, canvas: FigureCanvasTkAgg, master: tk.Misc, app: "PickView"):
+        D = Darkroom
+        super().__init__(canvas, master, pack_toolbar=False)
+        self.configure(background=D.chrome, borderwidth=0, height=app.px(36))
+        for child in self.winfo_children():
+            if isinstance(child, tk.Label):
+                child.configure(background=D.chrome, foreground=D.secondary, font=app.fonts.small)
+            elif isinstance(child, tk.Frame):
+                child.configure(background=D.separator, relief="flat", width=1)
+        for name, button in self._buttons.items():
+            Tooltip(button, tr(f"plot.tool.{name.lower()}"), app)
+        self.update()
+
     def _Button(self, text, image_file, toggle, command):  # noqa: N802  覆寫 matplotlib 的方法
         path = Path(image_file)
         large = path.with_name(f"{path.stem}_large.png")
@@ -115,7 +145,7 @@ class DarkToolbar(NavigationToolbar2Tk):
             img.putalpha(shape)
             return ImageTk.PhotoImage(img, master=self)
 
-        images = (icon(Darkroom.label), icon("#5c5c5c"))
+        images = (icon(Darkroom.label), icon(Darkroom.disabled))
         spec = (images[0], "disabled", images[1])
         if toggle:
             button = _ToolToggle(self, image=spec, command=command, style="Pick.Tool.Toolbutton")
@@ -165,6 +195,15 @@ class PickView(tk.Frame):
         self.events: queue.Queue = queue.Queue()
         self._apply_job: str | None = None
         self._sort = ("", False)
+        self._found = 0                        # 開啟的資料夾裡有幾張影像（還沒量測時，歡迎畫面顯示）
+        self._progress = (0, 0, 0.0)           # 量測到第幾張、共幾張、約剩幾秒
+        self._progress_dirty = False
+        self._file_width = 0                   # 清單「檔名」欄上次自動算的寬度
+        self._exposure_rows: list[tuple[MetricRow, str]] = []
+        self._viewfinder: ImageTk.PhotoImage | None = None
+        self._thumb_image: ImageTk.PhotoImage | None = None
+        self._preview_message = ""             # 沒有預覽可看時，取景框裡的說明
+        self._preview_shown = 0                # 預覽目前是照多寬畫的
         self._started = 0.0
         self.popover: tk.Toplevel | None = None
         self.popover_owner: tk.Widget | None = None
@@ -207,7 +246,7 @@ class PickView(tk.Frame):
         self._watch_job: str | None = None
         self._watch_sizes: dict[str, int] = {}
         self.only_reject_var = tk.BooleanVar(value=False)
-        # 「說明」選單的「開啟時檢查新版本」
+        # 「開啟時檢查新版本」：按版號跳出的選單，Mac 的「說明」選單也有
         self.update_check_var = tk.BooleanVar(value=update.enabled())
         self.update_check_var.trace_add("write", lambda *_: self.set_update_check(bool(self.update_check_var.get())))
         # 整理檔案：依哪些參數分資料夾（記住上次勾的）
@@ -304,7 +343,7 @@ class PickView(tk.Frame):
         body = tk.Frame(self, bg=Darkroom.canvas)
         body.pack(fill="both", expand=True)
         self._build_panel(body)
-        tk.Frame(body, bg=Darkroom.separator, width=1).pack(side="right", fill="y")
+        self._build_panel_handle(body)
         self._build_canvas_area(body)
         self._tag_widgets(self)
 
@@ -340,20 +379,19 @@ class PickView(tk.Frame):
 
         identity = tk.Frame(bar, bg=D.chrome)
         identity.pack(side="left", padx=(self.px(14), 0))
+        if LOGO.is_file():
+            with Image.open(LOGO) as im:
+                n = self.px(26)
+                self._logo = ImageTk.PhotoImage(im.convert("RGBA").resize((n, n), Image.LANCZOS), master=self)
+            tk.Label(identity, image=self._logo, bg=D.chrome, bd=0).pack(side="left", padx=(0, self.px(9)))
         tk.Label(identity, text=APP_NAME, font=self.fonts.title, fg=D.label, bg=D.chrome).pack(side="left")
-        badge = tk.Frame(identity, bg=D.beta, padx=1, pady=1)  # 1px 橘色外框
-        badge.pack(side="left", padx=(self.px(7), 0))
-        tk.Label(badge, text=f"v{__version__}", font=self.fonts.badge, fg=D.beta, bg=D.chrome,
-                 padx=self.px(4)).pack()
+        # 版號按一下：要不要檢查新版本、開下載頁面（Windows 沒有選單列，放這裡；Mac 另外在「說明」選單）
+        self.version_badge, version = self._badge(identity, D.separator_strong, D.secondary, self._version_menu)
+        version.configure(text=f"v{__version__}")
+        self.version_badge.pack(side="left", padx=(self.px(7), 0))
+        Tooltip(version, tr("gui.version.help"), self)
         # 有新版才出現：跟版號同樣的小框（藍色），按一下用瀏覽器下載
-        self.update_badge = tk.Frame(identity, bg=D.accent, padx=1, pady=1, cursor="hand2")
-        self.update_label = tk.Label(self.update_badge, font=self.fonts.badge, fg=D.accent, bg=D.chrome,
-                                     padx=self.px(4), cursor="hand2")
-        self.update_label.pack()
-        for w in (self.update_badge, self.update_label):
-            w.bind("<Button-1>", lambda _e: self.open_update())
-        self.update_label.bind("<Enter>", lambda _e: self.update_label.configure(bg=D.hover))
-        self.update_label.bind("<Leave>", lambda _e: self.update_label.configure(bg=D.chrome))
+        self.update_badge, self.update_label = self._badge(identity, D.accent, D.accent, self.open_update)
         self._update_tooltip = Tooltip(self.update_label, "", self)
         self._show_update(self.update_info)
 
@@ -374,8 +412,38 @@ class PickView(tk.Frame):
         Tooltip(self.move_btn, tr("gui.btn.move.help"), self)
 
         # 中間：目前的資料夾名稱，對應 APU Astro 的檔名
-        self.folder_title = tk.Label(bar, font=self.fonts.ui, bg=D.chrome)
-        self.folder_title.pack(side="left", expand=True, padx=self.px(16))
+        self.folder_title = tk.Label(bar, font=self.fonts.target, bg=D.chrome)
+        self.folder_title.pack(side="left", expand=True, fill="x", padx=self.px(16))
+        self._folder_tip = Tooltip(self.folder_title, "", self)  # 完整路徑
+        self.folder_title.bind("<Configure>", lambda _e: self._show_folder())
+
+    def _badge(self, parent: tk.Widget, edge: str, color: str, action: Callable[[], object]
+               ) -> tuple[tk.Frame, tk.Label]:
+        """名稱旁邊可以按的小框（外框、文字）；用 Tab 移過去時外框變亮，按空白鍵或 Enter 等於點一下。"""
+        D = Darkroom
+        box = tk.Frame(parent, bg=edge, padx=1, pady=1)
+        label = tk.Label(box, font=self.fonts.badge, fg=color, bg=D.chrome, padx=self.px(4), cursor="hand2",
+                         takefocus=1)
+        label.pack()
+        label.bind("<Button-1>", lambda _e: action())
+        _on_keys(label, action)
+        for sequence, widget, bg in (("<Enter>", label, D.hover), ("<Leave>", label, D.chrome),
+                                     ("<FocusIn>", box, D.label), ("<FocusOut>", box, edge)):
+            label.bind(sequence, lambda _e, w=widget, c=bg: w.configure(bg=c), add="+")
+        return box, label
+
+    def _show_folder(self) -> None:
+        folder = self._folder()
+        self._fit_label(self.folder_title, folder.name if folder else tr("gui.no_folder"), self.fonts.target)
+        self.folder_title.configure(fg=Darkroom.label if folder else Darkroom.secondary)
+        self._folder_tip.text = str(folder) if folder else ""
+
+    def _fit_label(self, label: tk.Label, text: str, font) -> bool:
+        """照標籤現在的寬度顯示文字，放不下就截短加「…」；回傳有沒有截短。"""
+        room = label.winfo_width() - self.px(4)
+        shown = _fit(text, font, room) if room > self.px(40) else text  # 還沒排版時寬度是 1
+        label.configure(text=shown)
+        return shown != text
 
     def _build_status_bar(self) -> None:
         D = Darkroom
@@ -387,24 +455,77 @@ class PickView(tk.Frame):
         self.indicator.pack(side="left", padx=(self.px(14), 0))
         self.status_dot = tk.Canvas(self.indicator, width=self.px(7), height=self.px(7), bg=D.chrome,
                                     highlightthickness=0)
-        self.progress = ttk.Progressbar(self.indicator, style="Dark.Horizontal.TProgressbar", length=self.px(120),
-                                        mode="determinate")
+        self.progress = ProgressTrack(self.indicator, self, D.chrome)
         tk.Label(bar, textvariable=self.summary_var, font=self.fonts.small, fg=D.label, bg=D.chrome
                  ).pack(side="right", padx=self.px(14))
-        tk.Label(bar, textvariable=self.status_var, font=self.fonts.small, fg=D.secondary, bg=D.chrome,
-                 anchor="w").pack(side="left", fill="x", expand=True, padx=self.px(8))
+        self.status_label = tk.Label(bar, font=self.fonts.small, fg=D.secondary, bg=D.chrome, anchor="w")
+        self.status_label.pack(side="left", fill="x", expand=True, padx=self.px(8))
+        self._status_tip = Tooltip(self.status_label, "", self)
+        self.status_label.bind("<Configure>", lambda _e: self._fit_status())
+        _trace(self.status_label, self.status_var, self._fit_status)
+
+    def _fit_status(self) -> None:
+        """狀態列放不下整句時截短，滑鼠停在上面看得到完整的內容。"""
+        text = self.status_var.get()
+        self._status_tip.text = text if self._fit_label(self.status_label, text, self.fonts.small) else ""
+
+    def _panel_width(self) -> float:
+        """右側面板寬度（未乘縮放），拖曳調整過的記在設定檔 panel_width。"""
+        D = Darkroom
+        try:
+            width = float(load_settings().get("panel_width", D.panel_width))
+        except (TypeError, ValueError):
+            width = D.panel_width
+        return max(D.panel_width, min(D.panel_max, width))
+
+    def set_panel_width(self, width: float, save: bool = True) -> None:
+        self._panel_wanted = max(Darkroom.panel_width, min(Darkroom.panel_max, float(width)))
+        self._fit_panel()
+        if save:
+            save_settings(panel_width=round(self._panel_wanted))
+
+    def _fit_panel(self) -> None:
+        """面板照使用者選的寬度；視窗比較窄時面板先縮，左邊至少留 740 給步驟欄、趨勢圖和清單。"""
+        room = self.panel_outer.master.winfo_width() / self._scale - 740
+        self._panel_shown = min(self._panel_wanted, max(Darkroom.panel_width, room))
+        self.panel_outer.configure(width=self.px(self._panel_shown))
+        self._fit_exposure_rows()
+
+    def _build_panel_handle(self, body: tk.Frame) -> None:
+        """面板左邊的分隔線：拖曳調整面板寬度，也可以用 Tab 移過去按左右鍵；點兩下恢復預設。"""
+        D = Darkroom
+        handle = tk.Frame(body, bg=D.chrome, width=self.px(5), takefocus=1,
+                          cursor="resizeleftright" if IS_MAC else "sb_h_double_arrow")
+        handle.pack(side="right", fill="y")
+        tk.Frame(handle, bg=D.separator, width=1).place(relx=1.0, x=-1, rely=0, relheight=1)
+
+        def drag(event: tk.Event) -> None:
+            right = self.panel_outer.winfo_rootx() + self.panel_outer.winfo_width()
+            self.set_panel_width((right - event.x_root) / self._scale, save=False)
+
+        handle.bind("<B1-Motion>", drag)
+        handle.bind("<ButtonRelease-1>", lambda _e: self.set_panel_width(self._panel_shown))
+        handle.bind("<Double-Button-1>", lambda _e: self.set_panel_width(D.panel_width))
+        handle.bind("<Left>", lambda _e: self.set_panel_width(self._panel_shown + 20))
+        handle.bind("<Right>", lambda _e: self.set_panel_width(self._panel_shown - 20))
+        for sequence, color in (("<Enter>", D.separator), ("<Leave>", D.chrome),
+                                ("<FocusIn>", D.accent), ("<FocusOut>", D.chrome)):
+            handle.bind(sequence, lambda _e, c=color: handle.configure(bg=c))
 
     def _build_panel(self, body: tk.Frame) -> None:
         D = Darkroom
-        outer = tk.Frame(body, bg=D.panel, width=self.px(D.panel_width))
+        self._panel_wanted = self._panel_shown = self._panel_width()
+        outer = tk.Frame(body, bg=D.chrome, width=self.px(self._panel_shown))
         outer.pack(side="right", fill="y")
         outer.pack_propagate(False)
+        self.panel_outer = outer
+        body.bind("<Configure>", lambda _e: self._fit_panel())
         # 分組一多，矮螢幕放不下：內容放在可捲動的 Canvas 裡，超出高度才出現捲軸
-        canvas = tk.Canvas(outer, bg=D.panel, highlightthickness=0, bd=0)
+        canvas = tk.Canvas(outer, bg=D.chrome, highlightthickness=0, bd=0)
         scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview, style="Dark.Vertical.TScrollbar")
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.pack(side="left", fill="both", expand=True)
-        panel = tk.Frame(canvas, bg=D.panel)
+        panel = tk.Frame(canvas, bg=D.chrome)
         window = canvas.create_window((0, 0), window=panel, anchor="nw")
         self.panel_canvas = canvas
 
@@ -422,8 +543,19 @@ class PickView(tk.Frame):
         self._relayout_panel = relayout
 
         group = PanelGroup(panel, self, "result", tr("gui.group.result"), tr("gui.group.result.info"))
-        self.metrics = {key: MetricRow(group.body, self, tr(f"gui.metric.{key}"))
-                        for key in ("frames", "kept", "rejected", "manual", "threshold", "ref_fwhm", "kept_exposure")}
+        # 左邊是保留比例的圓環，右邊是張數；其他數字排在下面
+        top = tk.Frame(group.body, bg=D.panel)
+        top.pack(fill="x", pady=(0, self.px(8)))
+        self.gauge = KeepGauge(top, self, D.panel)
+        self.gauge.pack(side="left")
+        counts = tk.Frame(top, bg=D.panel)
+        counts.pack(side="left", fill="x", expand=True, padx=(self.px(16), 0))
+        self.metrics = {key: MetricRow(parent, self, tr(f"gui.metric.{key}"))
+                        for parent, keys in ((counts, ("frames", "kept", "rejected", "manual")),
+                                             (group.body, ("threshold", "ref_fwhm", "kept_exposure")))
+                        for key in keys}
+        self.metrics["kept"].value.configure(fg=D.accent)      # 跟圓環、趨勢圖的顏色對得起來
+        self.metrics["rejected"].value.configure(fg=D.reject)
         # 保留片總曝光：超過一組、一晚時，每組、每晚各一行
         self.exposure_rows = tk.Frame(group.body, bg=D.panel)
         self.exposure_rows.pack(fill="x")
@@ -482,12 +614,14 @@ class PickView(tk.Frame):
                                   command=self._measure_new)
         self.new_btn.pack(anchor="w", pady=(self.px(6), 0))
         Tooltip(self.new_btn, tr("gui.btn.measure_new.help"), self)
+
         group = PanelGroup(panel, self, "rejects", tr("gui.group.rejects"), tr("gui.group.rejects.info"))
         tk.Label(group.body, text=tr("gui.reject_folder"), font=self.fonts.small, fg=D.secondary,
                  bg=D.panel).pack(anchor="w")
         self.reject_label = tk.Label(group.body, font=self.fonts.small, fg=D.label, bg=D.panel, anchor="w",
                                      justify="left")
         self.reject_label.pack(fill="x", pady=(self.px(2), self.px(8)))
+        self._reject_tip = Tooltip(self.reject_label, "", self)
         row = tk.Frame(group.body, bg=D.panel)
         row.pack(fill="x")
         self.change_btn = ttk.Button(row, text=tr("gui.btn.change"), style="Dark.TButton",
@@ -511,81 +645,69 @@ class PickView(tk.Frame):
         self.undo_organize_btn = ttk.Button(row, text=tr("gui.btn.undo_organize"), style="Dark.TButton",
                                             command=self._undo_organize)
         self.undo_organize_btn.pack(side="left", padx=(self.px(6), 0))
+        tk.Frame(panel, bg=D.chrome, height=self.px(8)).pack()  # 最後一張卡片下面的留白
 
     def _build_canvas_area(self, body: tk.Frame) -> None:
         D = Darkroom
-        area = tk.Frame(body, bg=D.canvas)
+        self.rail = StepRail(body, self, [(key, tr(f"gui.tab.{key}")) for key in ("plot", "list", "details")],
+                             lambda i: self.nb.select(i))
+        self.rail.pack(side="left", fill="y")
+        tk.Frame(body, bg=D.separator, width=1).pack(side="left", fill="y")
+        area = tk.Frame(body, bg=D.list_bg)
         area.pack(side="left", fill="both", expand=True)
 
-        # 還沒有結果時的歡迎畫面：Logo、名稱、副標與下一步提示
-        self.welcome = tk.Frame(area, bg=D.canvas)
-        hero = tk.Frame(self.welcome, bg=D.canvas)
-        hero.place(relx=0.5, rely=0.45, anchor="center")
-        if LOGO.is_file():
-            try:
-                self._logo = tk.PhotoImage(file=str(LOGO))
-                tk.Label(hero, image=self._logo, bg=D.canvas).pack(pady=(0, self.px(14)))
-            except tk.TclError:
-                pass
-        tk.Label(hero, text=APP_NAME, font=self.fonts.hero, fg=D.label, bg=D.canvas).pack()
-        tk.Label(hero, text=APP_SUBTITLE, font=self.fonts.hero_sub, fg=D.secondary, bg=D.canvas).pack()
-        self.welcome_hint = tk.Label(hero, font=self.fonts.ui, fg=D.accent, bg=D.canvas)
-        self.welcome_hint.pack(pady=(self.px(22), 0))
+        # 還沒有結果時的畫面：星空、下一步的按鈕，量測時是進度環（內容見 _update_welcome）
+        self.welcome = EmptySky(area, self, APP_NAME, "", tr("gui.menu.open"), self.ask_open)
 
         self.nb = ttk.Notebook(area, style="Dark.TNotebook")
         plot_tab = ttk.Frame(self.nb, style="Canvas.TFrame")
         self.nb.add(plot_tab, text=tr("gui.tab.plot"))
-        self.fig = Figure(figsize=(10, 6), layout="constrained", facecolor=D.canvas)
+        self.fig = Figure(figsize=(10, 6), layout="constrained", facecolor=D.list_bg)
         self.canvas = FigureCanvasTkAgg(self.fig, master=plot_tab)
-        toolbar = DarkToolbar(self.canvas, plot_tab, pack_toolbar=False)
-        toolbar.configure(background=D.chrome)
-        for child in toolbar.winfo_children():
-            try:
-                child.configure(background=D.separator if isinstance(child, tk.Frame) else D.chrome)
-                if isinstance(child, tk.Label):
-                    child.configure(foreground=D.secondary)
-            except tk.TclError:
-                pass
-        toolbar.update()
-        toolbar.pack(side="bottom", fill="x")
-        self.toolbar = toolbar
-        self.canvas.get_tk_widget().configure(bg=D.canvas, highlightthickness=0)
+        self.toolbar = DarkToolbar(self.canvas, plot_tab, self)
+        self.toolbar.pack(side="bottom", fill="x")
+        tk.Frame(plot_tab, bg=D.separator, height=1).pack(side="bottom", fill="x")
+        self.canvas.get_tk_widget().configure(bg=D.list_bg, highlightthickness=0)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         self.canvas.mpl_connect("button_press_event", self._plot_clicked)
-        self.nb.bind("<<NotebookTabChanged>>", lambda _e: self._draw_plot())
+        self.nb.bind("<<NotebookTabChanged>>", lambda _e: self._tab_changed())
 
         list_tab = ttk.Frame(self.nb, style="Canvas.TFrame")
         self.nb.add(list_tab, text=tr("gui.tab.list"))
-        top = tk.Frame(list_tab, bg=D.canvas)
-        top.pack(fill="x", padx=self.px(8), pady=self.px(6))
-        ParameterToggle(top, self, tr("gui.only_reject"), self.only_reject_var, bg=D.canvas).pack(side="left")
+        top = tk.Frame(list_tab, bg=D.chrome)
+        top.pack(fill="x")
+        tk.Frame(list_tab, bg=D.separator, height=1).pack(fill="x")
+        ParameterToggle(top, self, tr("gui.only_reject"), self.only_reject_var, bg=D.chrome).pack(
+            side="left", padx=self.px(12), pady=self.px(6))
         self.override_btns = []
         for key, choice in (("gui.btn.clear_override", None), ("gui.btn.force_reject", "reject"),
                             ("gui.btn.force_keep", "keep")):
             btn = ttk.Button(top, text=tr(key), style="Dark.TButton",
                              command=lambda c=choice: self._set_override(c))
-            btn.pack(side="right", padx=(self.px(6), 0))
+            btn.pack(side="right", padx=(0, self.px(12) if choice is None else self.px(6)))
             Tooltip(btn, tr("gui.override.help", shortcut=MULTI_SELECT_KEY), self)
             self.override_btns.append(btn)
-        self.row_menu = tk.Menu(self, tearoff=False, bg=D.group_header, fg=D.label,
-                                activebackground=D.prominent, activeforeground="white", bd=0)
+        self.row_menu = self._dark_menu()
         for key, choice in (("gui.btn.force_keep", "keep"), ("gui.btn.force_reject", "reject"),
                             ("gui.btn.clear_override", None)):
             self.row_menu.add_command(label=tr(key), command=lambda c=choice: self._set_override(c))
-        split = tk.Frame(list_tab, bg=D.canvas)
+        split = tk.Frame(list_tab, bg=D.list_bg)
         split.pack(fill="both", expand=True)
         self._build_preview_pane(split)
-        table = tk.Frame(split, bg=D.canvas)
+        table = tk.Frame(split, bg=D.list_bg)
         table.pack(side="left", fill="both", expand=True)
         self.tree = ttk.Treeview(table, columns=[c[0] for c in COLUMNS], show="headings", style="Dark.Treeview")
         for key, title, width, anchor in COLUMNS:
-            self.tree.heading(key, text=tr(title), command=lambda k=key: self._sort_by(k))
-            self.tree.column(key, width=self.px(width), anchor=anchor, stretch=key in ("file", "reason"))
+            self.tree.heading(key, command=lambda k=key: self._sort_by(k))
+            # 標題要放得下，含排序的箭頭
+            width = max(self.px(width), self.fonts.ui.measure(tr(title) + " ▲") + self.px(12))
+            self.tree.column(key, width=width, anchor=anchor, stretch=key in ("file", "reason"))
+        self._show_sort()
         self.tree.tag_configure("reject", foreground=D.reject)
         # 右鍵：Windows / Linux 是 Button-3，macOS 觸控板是 Button-2 或 Control-點
         for sequence in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
             self.tree.bind(sequence, self._show_row_menu)
-        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._schedule_preview())
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._selection_changed())
         # 快速挑片：K 強制保留、X 強制淘汰、A 改回自動
         for letter, choice in (("k", "keep"), ("x", "reject"), ("a", None)):
             for key in (letter, letter.upper()):
@@ -598,14 +720,41 @@ class PickView(tk.Frame):
         xs.grid(row=1, column=0, sticky="ew")
         table.rowconfigure(0, weight=1)
         table.columnconfigure(0, weight=1)
+        self.list_empty = tk.Label(table, text=tr("gui.list.no_rejects"), font=self.fonts.ui, fg=D.secondary,
+                                   bg=D.list_bg)
+        self._selection_changed()
 
         details_tab = ttk.Frame(self.nb, style="Canvas.TFrame")
         self.nb.add(details_tab, text=tr("gui.tab.details"))
         self.summary_text = tk.Text(details_tab, wrap="word", relief="flat", bg=D.list_bg, fg=D.label,
-                                    font=self.fonts.ui, padx=self.px(16), pady=self.px(12), highlightthickness=0,
-                                    insertbackground=D.label)
+                                    font=self.fonts.ui, padx=self.px(20), pady=self.px(14), highlightthickness=0,
+                                    insertbackground=D.label, selectbackground=D.segment_on,
+                                    selectforeground=D.label, spacing1=self.px(2), spacing3=self.px(2))
+        self.summary_text.tag_configure("head", font=self.fonts.bold, foreground=D.accent, spacing1=self.px(12))
+        self.summary_text.tag_configure("dim", foreground=D.secondary)
         self.summary_text.pack(fill="both", expand=True)
         self.summary_text.configure(state="disabled")
+
+    def _dark_menu(self) -> tk.Menu:
+        """右鍵選單、版號選單：跟著暗房配色（系統的選單是淺色的）。"""
+        D = Darkroom
+        return tk.Menu(self, tearoff=False, bg=D.group_header, fg=D.label, activebackground=D.hover,
+                       activeforeground=D.label, selectcolor=D.label, font=self.fonts.ui, bd=0)
+
+    def _version_menu(self) -> None:
+        """按版號：要不要在開啟時檢查新版本、開下載頁面。"""
+        menu = self._dark_menu()
+        menu.add_checkbutton(label=tr("gui.menu.check_updates"), variable=self.update_check_var)
+        menu.add_command(label=tr("gui.menu.releases"), command=lambda: webbrowser.open(update.RELEASES_URL))
+        badge = self.version_badge
+        try:
+            menu.tk_popup(badge.winfo_rootx(), badge.winfo_rooty() + badge.winfo_height() + self.px(4))
+        finally:
+            menu.grab_release()
+
+    def _tab_changed(self) -> None:
+        self.rail.select(self.nb.index("current"))
+        self._draw_plot()
 
     def _scroll_panel(self, event: tk.Event) -> None:
         """滑鼠在右側面板上時，滾輪捲動面板（其他地方的滾輪照原本的行為）。"""
@@ -630,7 +779,13 @@ class PickView(tk.Frame):
         pane.pack_propagate(False)
         tk.Frame(parent, bg=D.separator, width=1).pack(side="right", fill="y")
         self.preview_pane = pane
-        self.preview_title = tk.Label(pane, font=self.fonts.small, fg=D.label, bg=D.list_bg, anchor="w")
+        # 視窗窄的時候預覽區縮小一點，清單才看得到檔名以外的欄位
+        parent.bind("<Configure>", lambda e: pane.configure(
+            width=max(self.px(340), min(self.px(440), round(e.width * 0.5)))))
+        pane.bind("<Configure>", lambda _e: self._preview_resized())
+        # 完整檔名（清單裡省略了共同的開頭），太長就換行
+        self.preview_title = tk.Label(pane, font=self.fonts.small, fg=D.label, bg=D.list_bg, anchor="w",
+                                      justify="left")
         self.preview_title.pack(fill="x", padx=self.px(10), pady=(self.px(8), 0))
         self.preview_sky = tk.Label(pane, font=self.fonts.small, fg=D.secondary, bg=D.list_bg, anchor="w")
         self.preview_sky.pack(fill="x", padx=self.px(10), pady=(0, self.px(4)))
@@ -640,14 +795,15 @@ class PickView(tk.Frame):
         self.pane_frames = {key: tk.Frame(pane, bg=D.list_bg) for key in ("preview", "info", "hist", "field")}
 
         page = self.pane_frames["preview"]
-        self.preview_thumb = tk.Label(page, bg=D.list_bg, fg=D.secondary, font=self.fonts.small,
-                                      text=tr("gui.preview.hint"), cursor="crosshair")
+        self.preview_thumb = tk.Canvas(page, bg=D.list_bg, highlightthickness=0, bd=0)
         self.preview_thumb.pack(padx=self.px(10))
-        self.preview_thumb.bind("<Button-1>", self._move_closeup)
+        for sequence in ("<Button-1>", "<B1-Motion>"):
+            self.preview_thumb.bind(sequence, self._move_closeup)
         self.preview_caption = tk.Label(page, font=self.fonts.small, fg=D.secondary, bg=D.list_bg, anchor="w")
         self.preview_caption.pack(fill="x", padx=self.px(10), pady=(self.px(8), self.px(4)))
-        self.preview_closeup = tk.Label(page, bg=D.list_bg)
+        self.preview_closeup = tk.Label(page, bg=D.list_bg, bd=0)
         self.preview_closeup.pack(padx=self.px(10))
+        page.bind("<Configure>", lambda _e: self._show_closeup())  # 放大圖填滿剩下的高度
 
         # 資訊：唯讀的文字，標籤在左、值在右（用 Tab 對齊）
         page = self.pane_frames["info"]
@@ -657,6 +813,7 @@ class PickView(tk.Frame):
         self.info_text.tag_configure("head", font=self.fonts.bold, foreground=D.label, spacing1=self.px(4))
         self.info_text.tag_configure("dim", foreground=D.secondary)
         self.info_text.tag_configure("bad", foreground=D.reject)
+        self.info_text.tag_configure("row", lmargin2=self.px(96))  # 值太長換行時對齊值，不要跑到標籤下面
         self.info_text.pack(fill="both", expand=True)
         self.info_text.configure(state="disabled")
 
@@ -668,9 +825,8 @@ class PickView(tk.Frame):
                   self.hist_stretch_var).pack(side="left")
         Segmented(row, self, [("rgb", tr("gui.hist.rgb")), ("lum", tr("gui.hist.lum"))],
                   self.hist_channel_var).pack(side="right")
-        self.hist_stats = tk.Text(page, height=6, relief="flat", bg=D.list_bg, fg=D.label, font=self.fonts.mono,
-                                  padx=self.px(10), highlightthickness=0, cursor="arrow",
-                                  tabs=tuple(v for x in (130, 210, 290, 390) for v in (self.px(x), "right")))
+        self.hist_stats = tk.Text(page, height=6, wrap="none", relief="flat", bg=D.list_bg, fg=D.label,
+                                  font=self.fonts.mono, padx=self.px(10), highlightthickness=0, cursor="arrow")
         self.hist_stats.tag_configure("dim", foreground=D.secondary, font=self.fonts.small)
         self.hist_stats.pack(side="bottom", fill="x", pady=(0, self.px(6)))
         self.hist_stats.configure(state="disabled")
@@ -691,14 +847,19 @@ class PickView(tk.Frame):
         self.field_text = tk.Text(page, height=11, wrap="word", relief="flat", bg=D.list_bg, fg=D.label,
                                   font=self.fonts.small, padx=self.px(10), highlightthickness=0, cursor="arrow",
                                   tabs=(self.px(96),))
-        self.field_text.tag_configure("dim", foreground=D.secondary)
+        # 中文說明逐字換行：照空格斷的話，數字、英文前後會提早換行，變得很碎
+        self.field_text.tag_configure("dim", foreground=D.secondary,
+                                      wrap="char" if get_language() == "zh" else "word")
         self.field_text.tag_configure("bad", foreground=D.reject)
+        self.field_text.tag_configure("row", lmargin2=self.px(96))
+        self.field_text.bind("<Configure>", lambda _e: self._fit_field_text())
         self.field_text.pack(side="bottom", fill="x", pady=(0, self.px(6)))
         self.field_text.configure(state="disabled")
         self.field_fig = Figure(figsize=(4.2, 4.2), facecolor=D.list_bg)
         self.field_canvas = FigureCanvasTkAgg(self.field_fig, master=page)
         self.field_canvas.get_tk_widget().configure(bg=D.list_bg, highlightthickness=0)
         self.field_canvas.get_tk_widget().pack(fill="both", expand=True, padx=self.px(4), pady=(self.px(4), 0))
+        self._clear_preview(tr("gui.preview.hint"))
         self._show_pane()
 
     def _hist_option_changed(self) -> None:
@@ -739,11 +900,26 @@ class PickView(tk.Frame):
         view = self.field_view_var.get()
         draw_field(self.field_fig, result, message, view)
         self.field_canvas.draw_idle()
+        self._write(self.field_text, field_lines(result, view))
+        self._fit_field_text()
+
+    def _fit_field_text(self) -> None:
+        """說明有幾行就留幾行的高度（窄的時候會多換幾行），最後面的提醒才不會被切掉；其他空間都給圖。"""
         text = self.field_text
+        if text.winfo_width() < self.px(100):  # 還沒排版
+            return
+        lines = int(text.tk.call(text, "count", "-update", "-displaylines", "1.0", "end-1c"))
+        height = min(16, max(9, lines))
+        if height != int(text.cget("height")):
+            text.configure(height=height)
+
+    @staticmethod
+    def _write(text: tk.Text, lines: list[tuple[str, str]]) -> None:
+        """換掉唯讀文字框的內容；「標籤\t值」的那幾行加上 row 樣式。"""
         text.configure(state="normal")
         text.delete("1.0", "end")
-        for line, tag in field_lines(result, view):
-            text.insert("end", line, tag)
+        for line, tag in lines:
+            text.insert("end", line, ("row", tag) if "\t" in line else tag)
         text.configure(state="disabled")
 
     def _start_field(self, cache_key: str, keys: list[str]) -> None:
@@ -800,28 +976,18 @@ class PickView(tk.Frame):
         threshold = sel.thresholds.get(d.group) if d is not None and sel is not None else None
         preview = self._previews.get(key) if key else None
         if pane == "info":
-            text = self.info_text
-            text.configure(state="normal")
-            text.delete("1.0", "end")
-            if d is None:
-                text.insert("end", tr("gui.preview.hint"), "dim")
-            else:
+            lines = [(tr("gui.preview.hint"), "dim")]
+            if d is not None:
                 weights = self._weights() or {}
                 total = sum(weights.values()) or 1.0
-                for line, tag in info_lines(d, result, {m: w / total for m, w in weights.items()}, group, preview,
-                                            self._sky_text(key), threshold):
-                    text.insert("end", line, tag)
-            text.configure(state="disabled")
+                lines = info_lines(d, result, {m: w / total for m, w in weights.items()}, group, preview,
+                                   self._sky_text(key), threshold)
+            self._write(self.info_text, lines)
         else:
             draw_histogram(self.hist_fig, preview if key else None, stretched=self.hist_stretch_var.get() != "linear",
                            luminance=self.hist_channel_var.get() == "lum")
             self.hist_canvas.draw_idle()
-            text = self.hist_stats
-            text.configure(state="normal")
-            text.delete("1.0", "end")
-            for line, tag in histogram_stats(preview):
-                text.insert("end", line, tag)
-            text.configure(state="disabled")
+            self._write(self.hist_stats, histogram_stats(preview))
 
     def _schedule_preview(self) -> None:
         if self._preview_job is not None:
@@ -847,7 +1013,9 @@ class PickView(tk.Frame):
             return
         name = selected[0]
         self._preview_name = name
-        self.preview_title.configure(text=name)
+        folder, slash, file = name.rpartition("/")
+        title = f"{folder}/\n{file}" if slash else file
+        self.preview_title.configure(text=title.replace(" ", "\u00a0"))  # 換行時排滿一行，不要只在空格斷
         self.preview_sky.configure(text=self._sky_text(name))
         self._refresh_detail()
         if name in self._previews:
@@ -881,33 +1049,91 @@ class PickView(tk.Frame):
         return tr("gui.preview.sky_moon_down", alt=m.altitude, illum=illum)
 
     def _clear_preview(self, text: str) -> None:
-        self.preview_thumb.configure(image="", text=text)
+        """沒有預覽可以看：畫一個空的取景框，說明寫在裡面。"""
+        D, px = Darkroom, self.px
+        w = self._fit_preview_width()
+        h = w * 2 // 3
+        self._preview_message = text
+        if self._viewfinder is None or self._viewfinder.width() != w:
+            def draw(d, k: int) -> None:
+                m, cx, cy, r = px(4) * k, w * k / 2, h * k * 0.42, px(26) * k
+                corner_brackets(d, (m, m, w * k - m, h * k - m), px(18) * k, D.separator_strong, k)
+                d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=D.separator_strong, width=k)
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    d.line((cx + dx * r * 0.55, cy + dy * r * 0.55, cx + dx * r * 1.4, cy + dy * r * 1.4),
+                           fill=D.separator_strong, width=k)
+
+            self._viewfinder = smooth(self, w, h, D.list_bg, draw)
+        thumb = self.preview_thumb
+        thumb.delete("all")
+        thumb.configure(cursor="arrow", height=h)
+        thumb.create_image(0, 0, image=self._viewfinder, anchor="nw")
+        thumb.create_text(w / 2, h * 0.66, text=text, font=self.fonts.small, fill=D.secondary, anchor="n",
+                          justify="center", width=w - px(60))
+        self._thumb_image = None
         self.preview_closeup.configure(image="")
         self.preview_caption.configure(text="")
+
+    def _preview_width(self) -> int:
+        return max(self.px(200), self.preview_pane.winfo_width() - self.px(20))
+
+    def _fit_preview_width(self) -> int:
+        """縮圖、標題、直方圖下面的數字表照預覽區現在的寬度排；回傳這個寬度。"""
+        width = self._preview_shown = self._preview_width()
+        self.preview_thumb.configure(width=width)
+        self.preview_title.configure(wraplength=width - self.px(8))  # 扣掉標籤自己的邊，不然最後一個字會被切到
+        self.hist_stats.configure(tabs=tuple(v for x in (0.31, 0.51, 0.71, 0.96) for v in (round(width * x), "right")))
+        return width
+
+    def _preview_resized(self) -> None:
+        if self._preview_width() == self._preview_shown:
+            return
+        if self._thumb_image is None:
+            self._clear_preview(self._preview_message)
+        else:
+            self._show_preview()
 
     def _show_preview(self) -> None:
         preview = self._previews.get(self._preview_name or "")
         if preview is None:
             return
-        width = max(self.px(200), self.preview_pane.winfo_width() - self.px(20))
+        width = self._fit_preview_width()
         thumb = thumbnail(preview, width, self.px(300))
         self._thumb_image = ImageTk.PhotoImage(thumb, master=self.root)
-        self.preview_thumb.configure(image=self._thumb_image, text="")
-        cells = max(40, width // 2)
-        self._closeup_image = ImageTk.PhotoImage(closeup(preview, *self._preview_center, cells, 2),
+        canvas = self.preview_thumb
+        canvas.delete("all")
+        canvas.configure(cursor="crosshair", height=thumb.height)
+        canvas.create_image((width - thumb.width) // 2, 0, image=self._thumb_image, anchor="nw")
+        canvas.create_rectangle(0, 0, 0, 0, outline=Darkroom.accent, width=max(1, self.px(1)), tags="marker")
+        self.preview_caption.configure(text=tr("gui.preview.closeup"))
+        self._show_closeup()
+
+    def _show_closeup(self) -> None:
+        """縮圖下面的放大圖，填滿剩下的高度；縮圖上的框標出放大的是哪一塊。"""
+        preview, thumb = self._previews.get(self._preview_name or ""), self._thumb_image
+        if preview is None or thumb is None:
+            return
+        width = self._preview_width()
+        room = self.pane_frames["preview"].winfo_height() - self.preview_closeup.winfo_y() - self.px(10)
+        across = max(40, width // 2)
+        down = max(40, min(width, room) // 2) if room > 1 else across
+        self._closeup_image = ImageTk.PhotoImage(closeup(preview, *self._preview_center, across, 2, down),
                                                  master=self.root)
         self.preview_closeup.configure(image=self._closeup_image)
-        self.preview_caption.configure(text=tr("gui.preview.closeup"))
+        x0, y0, x1, y1 = closeup_box(preview, *self._preview_center, across, down)
+        w, h = thumb.width(), thumb.height()
+        left = (self._preview_shown - w) // 2
+        self.preview_thumb.coords("marker", left + x0 * w, y0 * h, left + x1 * w - 1, y1 * h - 1)
 
     def _move_closeup(self, event: tk.Event) -> None:
-        image = getattr(self, "_thumb_image", None)
+        """在縮圖上點一下或拖曳：放大圖換到那個位置。"""
+        image = self._thumb_image
         if image is None or self._preview_name not in self._previews:
             return
-        # Label 把圖置中，換算成圖上的相對位置
-        x = (event.x - (self.preview_thumb.winfo_width() - image.width()) / 2) / image.width()
-        y = (event.y - (self.preview_thumb.winfo_height() - image.height()) / 2) / image.height()
+        x = (event.x - (self._preview_shown - image.width()) // 2) / image.width()
+        y = event.y / image.height()
         self._preview_center = (min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0))
-        self._show_preview()
+        self._show_closeup()
 
     # ------------------------------------------------------------------ 說明氣泡
 
@@ -916,14 +1142,15 @@ class PickView(tk.Frame):
         self.close_popover()
         top = tk.Toplevel(self.root)
         top.overrideredirect(True)
-        top.configure(bg=D.separator)
+        top.configure(bg=D.separator_strong)
         tk.Label(top, text=text, font=self.fonts.ui, fg=D.label, bg=D.group_header, justify="left",
                  wraplength=self.px(360), padx=self.px(16), pady=self.px(14)).pack(padx=1, pady=1)
         top.update_idletasks()
         # 面板在右邊，說明往左邊開
         x = owner.winfo_rootx() - top.winfo_reqwidth() - self.px(8)
-        y = owner.winfo_rooty() - self.px(6)
-        top.geometry(f"+{max(x, self.root.winfo_rootx())}+{y}")
+        bottom = self.root.winfo_rooty() + self.root.winfo_height()
+        y = min(owner.winfo_rooty() - self.px(6), bottom - top.winfo_reqheight() - self.px(8))  # 不超出視窗下緣
+        top.geometry(f"+{max(x, self.root.winfo_rootx())}+{max(y, self.root.winfo_rooty())}")
         self.popover, self.popover_owner = top, owner
 
     def close_popover(self) -> None:
@@ -961,16 +1188,22 @@ class PickView(tk.Frame):
             self.rebuild()
 
     def rebuild(self) -> None:
-        """照目前語言重建自己的介面，已經量好的結果、設定都保留。"""
+        """照目前語言重建自己的介面，已經量好的結果、設定都保留，也留在原本那一頁、選著原本那一張。"""
         if self.lang_var.get() != get_language():
             self.lang_var.set(get_language())
         self.close_popover()
+        page, selected = self.nb.index("current"), self.tree.selection()
         for child in self.winfo_children():
             child.destroy()
+        self._file_width, self._exposure_rows = 0, []
+        self._viewfinder = self._thumb_image = None
         self._build()
+        self.nb.select(page)
+        self.rail.select(page)
         if self.frames:
             self._apply()
         self._refresh_all()
+        self.tree.selection_set([key for key in selected if self.tree.exists(key)])
         # Mac：在已經顯示的視窗裡重建，Canvas 裡的面板要等整個畫面排完再排一次才會畫出來，不然整片空白
         self.update_idletasks()
         self._relayout_panel()
@@ -1079,30 +1312,41 @@ class PickView(tk.Frame):
         self.undo_organize_btn.state([idle if has_folder and (folder / ORGANIZE_LOG).is_file() else "disabled"])
 
         D = Darkroom
-        self.folder_title.configure(text=folder.name if folder else tr("gui.no_folder"),
-                                    fg=D.label if folder else D.secondary)
+        self._show_folder()
         reject_dir = self._reject_dir()
         if self._recursive():
             self.reject_label.configure(text=f"{_short_path(custom)}\n{tr('gui.reject_mirror')}" if custom
                                         else tr("gui.reject_each"))
         else:
             self.reject_label.configure(text=_short_path(str(reject_dir)) if reject_dir else "—")
+        self._reject_tip.text = custom or str(reject_dir or "")  # 上面的路徑可能省略了中間
         if busy:
             self.status_dot.pack_forget()
-            self.progress.pack(side="left", pady=self.px(9))
+            self.progress.pack(side="left")
         else:
             self.progress.pack_forget()
             self.status_dot.pack(side="left")
             self.status_dot.delete("all")
-            color = D.accent if self.selection is not None else D.secondary
+            color = D.success if self.selection is not None else D.secondary
             self.status_dot.create_oval(0, 0, self.px(6), self.px(6), fill=color, outline=color)
-        if busy:
-            hint = tr("gui.welcome.measuring")
-        elif has_folder:
-            hint = tr("gui.welcome.ready")
+        self.rail.set_enabled(self.selection is not None, tr("gui.rail.locked"))
+        self._update_welcome()
+
+    def _update_welcome(self) -> None:
+        """還沒有結果時的畫面：依做到哪一步換說明和按鈕（開啟資料夾 → 量測 → 進度與停止）。"""
+        if self.selection is not None:
+            return
+        if self.is_busy():
+            i, n, eta = self._progress
+            share = i / n if n else 0.0
+            self.welcome.show(f"{int(share * 100)}%", tr("gui.welcome.progress", i=i, n=n) + self._eta_text(i, n, eta),
+                              tr("gui.btn.stop"), self._stop, progress=share)
+        elif self._found:
+            self.welcome.show(APP_NAME, tr("gui.welcome.ready", n=self._found), tr("gui.btn.measure"),
+                              self._start_measure)
         else:
-            hint = tr("gui.welcome.hint")
-        self.welcome_hint.configure(text=hint)
+            self.welcome.show(APP_NAME, f"{APP_SUBTITLE}\n{tr('gui.welcome.hint')}", tr("gui.menu.open"),
+                              self.ask_open)
 
     def _weights(self) -> dict[str, float] | None:
         """目前的權重（相對值）；讀不到或全部是 0 時回傳 None。"""
@@ -1177,8 +1421,10 @@ class PickView(tk.Frame):
             self.welcome.pack(fill="both", expand=True)
             for row in self.metrics.values():
                 row.set("—")
+            self.gauge.set(None, 0)
             for child in self.exposure_rows.winfo_children():
                 child.destroy()
+            self._exposure_rows = []
             self.summary_var.set("")
 
     # ------------------------------------------------------------------ 資料夾
@@ -1241,15 +1487,19 @@ class PickView(tk.Frame):
         self._preview_name = None
         self._clear_preview(tr("gui.preview.hint"))
         self._fill_table()
-        self._set_summary_text("")
-        self.progress.configure(value=0)
+        self._set_summary_text([])
+        self.preview_title.configure(text="")
+        self.preview_sky.configure(text="")
+        self._found = 0
         if not folder.is_dir():
             self._status(lambda: tr("gui.status.no_folder", folder=folder))
         elif (folder / REPORT_NAME).is_file():
             self._load_report()
+            if self.selection is None:  # 報表讀不懂，或一張都對不上：還是可以重新量測
+                self._found = len(collect_files(folder, self._reject_dir(), recursive)[0])
         else:
             files, home_of = collect_files(folder, self._reject_dir(), recursive)
-            n = len(files)
+            self._found = n = len(files)
             k = len({Path(home_of.get(str(p), p)).resolve().parent for p in files})
             if recursive and n:
                 self._status(lambda: tr("gui.status.found_dirs", n=n, k=k))
@@ -1344,7 +1594,8 @@ class PickView(tk.Frame):
         """在背景量測，量完送出 (kind, 結果)：measured 是整批重量，watched 是監看到的新檔案。"""
         self.cancel.clear()
         self._single_note = False
-        self.progress.configure(value=0, maximum=len(files))
+        self._progress = (0, len(files), 0.0)
+        self.progress.set(0, len(files))
         self._started = time.monotonic()
         self.worker = threading.Thread(target=self._measure_worker,
                                        args=(files, home_of, self._workers(), kind), daemon=True)
@@ -1433,16 +1684,21 @@ class PickView(tk.Frame):
             pass
         finally:  # 處理某個事件出錯也要繼續收後面的，不然進度、預覽會從此不動
             self._poll_job = self.after(100, self._poll)
+        if self._progress_dirty:  # 一輪裡量好好幾張也只畫一次
+            self._progress_dirty = False
+            self.progress.set(*self._progress[:2])
+            self._update_welcome()
 
     @staticmethod
-    def _progress_text(i: int, n: int, eta: float, name: str) -> str:
-        if eta >= 90:
-            left = tr("gui.status.left_min", m=eta / 60)
-        elif i < n:
-            left = tr("gui.status.left_sec", s=eta)
-        else:
-            left = ""
-        return tr("gui.status.progress", i=i, n=n, left=left, name=name)
+    def _eta_text(i: int, n: int, eta: float) -> str:
+        """「，約剩 3 分」；第一張量完以前不知道，是空的。"""
+        if i <= 0 or i >= n:
+            return ""
+        return tr("gui.status.left_min", m=eta / 60) if eta >= 90 else tr("gui.status.left_sec", s=eta)
+
+    @classmethod
+    def _progress_text(cls, i: int, n: int, eta: float, name: str) -> str:
+        return tr("gui.status.progress", i=i, n=n, left=cls._eta_text(i, n, eta), name=name)
 
     def _handle(self, event: tuple) -> None:
         kind = event[0]
@@ -1473,8 +1729,8 @@ class PickView(tk.Frame):
             return
         if kind == "progress":
             _, i, n, m = event
-            self.progress.configure(value=i)
             eta = (time.monotonic() - self._started) / i * (n - i)
+            self._progress, self._progress_dirty = (i, n, eta), True
             name = Path(m.file).name
             self._status(lambda: self._progress_text(i, n, eta, name))
         elif kind in ("watched", "added"):
@@ -1510,7 +1766,6 @@ class PickView(tk.Frame):
                 self._status(lambda: tr("gui.status.cancelled_kept", n=n))
             else:
                 self._status(lambda: tr("gui.status.cancelled"))
-            self.progress.configure(value=0)
             self._update_buttons()
         elif kind == "error":
             self.worker = None
@@ -1606,6 +1861,7 @@ class PickView(tk.Frame):
             extra = tr("gui.summary.groups", g=len(th)) if th else ""
         self.summary_var.set(tr("gui.summary", n=n, keep=kept, reject=n - kept, extra=extra))
 
+        self.gauge.set(kept, n)
         self.metrics["frames"].set(str(n))
         self.metrics["kept"].set(str(kept))
         self.metrics["rejected"].set(str(n - kept))
@@ -1621,59 +1877,60 @@ class PickView(tk.Frame):
 
         lines = self._show_exposure(sel)
         parts = [f"{tr_metric(m)} {cfg.weights[m] * 100:.0f}%" for m in METRICS]
-        lines += [tr("summary.weights", parts=tr("summary.part_sep").join(parts)), ""]
+        lines += [(tr("summary.weights", parts=tr("summary.part_sep").join(parts)), "")]
         for label, size in sel.group_sizes.items():
-            lines.append(tr("summary.group_header", label=label or tr("group.all"), n=size))
+            lines.append((tr("summary.group_header", label=label or tr("group.all"), n=size), "head"))
             result = sel.results.get(label)
-            lines += score_summary_lines(result) if result else [tr("summary.no_measurable")]
-            lines.append("")
-        self._set_summary_text("\n".join(lines))
+            lines += [(line, "") for line in (score_summary_lines(result) if result
+                                              else [tr("summary.no_measurable")])]
+        self._set_summary_text(lines)
         self._plot_dirty = True
         self._draw_plot()
         self._fill_table()
         self._update_result_view()
         self._update_buttons()
 
-    def _show_exposure(self, sel: Selection) -> list[str]:
+    def _show_exposure(self, sel: Selection) -> list[tuple[str, str]]:
         """保留片總曝光：右側「結果」一列（超過一組、一晚時每組、每晚各一行），回傳門檻細節分頁用的幾行字。"""
         total, n_kept, missing = kept_exposure(sel.decisions)
         self.metrics["kept_exposure"].set(format_duration(total) if total else "—")
         rows: list[tuple[str, float, int]] = []
-        lines = [tr("summary.exposure", t=format_duration(total), n=n_kept)]
+        lines = [(tr("summary.exposure", t=format_duration(total), n=n_kept), "")]
         if missing:
-            lines.append(tr("summary.exposure_missing", n=missing))
+            lines.append((tr("summary.exposure_missing", n=missing), "dim"))
         if len(sel.group_sizes) > 1:
-            # 面板上只寫各組不一樣的那幾段（例如每晚分開時只寫日期），組名太長擠不下
-            sep = tr("group.sep")
-            common = set.intersection(*(set(label.split(sep)) for label in sel.group_sizes))
+            short = short_labels(sel.group_sizes)  # 面板上放不下完整組名，只寫各組不一樣的那幾段
             for label in sel.group_sizes:
                 t, n, _ = kept_exposure([d for d in sel.decisions if d.group == label])
-                short = sep.join(p for p in label.split(sep) if p not in common)
-                rows.append((short or label or tr("group.all"), t, n))
-                lines.append(tr("summary.exposure_line", label=label or tr("group.all"), n=n, t=format_duration(t)))
+                rows.append((short[label] or tr("group.all"), t, n))
+                lines.append((tr("summary.exposure_line", label=label or tr("group.all"), n=n, t=format_duration(t)),
+                              "dim"))
         nights = assign_nights([d.metrics for d in sel.decisions])
         night_labels = sorted(set(nights.values()))
         if len(night_labels) > 1 and not self.group_night_var.get():  # 每晚分開時，上面每組就是每晚
-            lines.append(tr("summary.exposure_nights"))
+            lines.append((tr("summary.exposure_nights"), "dim"))
             for night in night_labels:
                 t, n, _ = kept_exposure([d for d in sel.decisions if nights.get(d.metrics.file) == night])
                 rows.append((night, t, n))
-                lines.append(tr("summary.exposure_line", label=night, n=n, t=format_duration(t)))
+                lines.append((tr("summary.exposure_line", label=night, n=n, t=format_duration(t)), "dim"))
         for child in self.exposure_rows.winfo_children():
             child.destroy()
-        width = self.px(Darkroom.panel_width - 50)  # 面板內容的寬度（扣掉左右留白、捲軸）
+        self._exposure_rows = []
         for label, t, n in rows:
             row = MetricRow(self.exposure_rows, self, "")
-            value = tr("gui.metric.exposure_row", t=format_duration(t), n=n)
-            row.set(value)
-            # 組名太長（例如「無濾鏡／曝光 300s／增益 111／2026-09-05 晚」）就截短，數字才不會被擠出去
-            room = width - self.fonts.mono.measure(value) - self.px(12)
-            title = row.winfo_children()[0]
-            title.configure(text=_fit(f"  {label}", self.fonts.small, room))
-            Tooltip(title, label, self)
+            row.set(tr("gui.metric.exposure_row", t=format_duration(t), n=n))
+            Tooltip(row.title, label, self)
+            self._exposure_rows.append((row, label))
+        self._fit_exposure_rows()
         self._tag_widgets(self.exposure_rows)
-        lines.append("")
         return lines
+
+    def _fit_exposure_rows(self) -> None:
+        """組名太長（例如「無濾鏡／曝光 300s／增益 111／2026-09-05 晚」）就截短，右邊的數字才不會被擠出去。"""
+        room = self.px(self._panel_shown - 60)  # 卡片內容的寬度（扣掉卡片外距、左右留白、捲軸）
+        for row, label in self._exposure_rows:
+            used = self.fonts.mono.measure(row.value.cget("text")) + self.px(12)
+            row.title.configure(text=_fit(f"  {label}", self.fonts.small, room - used))
 
     def _draw_plot(self) -> None:
         """趨勢圖要重畫時，等切到趨勢圖分頁才畫（在清單上連續挑片時不用每次都重畫）。"""
@@ -1717,11 +1974,9 @@ class PickView(tk.Frame):
         visible = (last - first) * len(items)
         self.tree.yview_moveto(max(0.0, (items.index(key) - visible / 2) / len(items)))
 
-    def _set_summary_text(self, text: str) -> None:
-        self.summary_text.configure(state="normal")
-        self.summary_text.delete("1.0", "end")
-        self.summary_text.insert("1.0", text)
-        self.summary_text.configure(state="disabled")
+    def _set_summary_text(self, lines: list[tuple[str, str]]) -> None:
+        """門檻細節分頁：[(一行文字, 樣式：head / dim / "")]。"""
+        self._write(self.summary_text, [(line + "\n", tag) for line, tag in lines])
 
     def _fill_table(self) -> None:
         selected = set(self.tree.selection())
@@ -1730,9 +1985,19 @@ class PickView(tk.Frame):
         if not self._recursive():
             columns.remove("folder")
         self.tree.configure(displaycolumns=columns)
+        self.list_empty.place_forget()
         if self.selection is None:
             return
         rows = sorted(self.selection.decisions, key=lambda d: (d.metrics.date_obs or "", d.metrics.file))
+        # 檔名開頭大家都一樣的部分省略成「…」（完整檔名在右邊預覽的標題），才看得出哪張是哪張
+        names = [Path(d.metrics.file).name for d in rows]
+        head = common_head(names)
+        shown = {name: f"…{name[head:]}" if head else name for name in names}
+        width = self.fonts.ui.measure(max(shown.values(), key=len)) + self.px(16)
+        width = min(self.px(330), max(self.px(110), width))
+        if width != self._file_width:  # 同一批片只調一次，使用者自己拉過的欄寬不要改回去
+            self._file_width = width
+            self.tree.column("file", width=width)
         keep_text, reject_text = tr("term.keep"), tr("term.reject")
         folder = self._folder()
         for d in rows:
@@ -1746,7 +2011,7 @@ class PickView(tk.Frame):
             if d.override:
                 result = f"✎ {result}"  # 手動覆寫
             self.tree.insert("", "end", iid=key, tags=() if d.keep else ("reject",), values=(
-                Path(m.file).name, sub, result, _fmt(d.score, ".1f"),
+                shown[Path(m.file).name], sub, result, _fmt(d.score, ".1f"),
                 _fmt(m.fwhm, ".2f"), _fmt(m.eccentricity, ".2f"), m.n_stars, _fmt(m.background, ".0f"),
                 _fmt(m.snr, ".1f"), _fmt(m.altitude, ".0f"), _fmt(m.moon_alt, ".0f"),
                 d.group, "; ".join(str(r) for r in d.reasons)))
@@ -1755,6 +2020,16 @@ class PickView(tk.Frame):
         keep = [iid for iid in selected if self.tree.exists(iid)]
         if keep:
             self.tree.selection_set(keep)
+        if not self.tree.get_children():
+            self.list_empty.place(relx=0.5, rely=0.4, anchor="center")
+
+    def _selection_changed(self) -> None:
+        """清單選取換了：沒選到片時手動決定的按鈕不能按，有選就載入預覽。"""
+        state = "!disabled" if self.tree.selection() else "disabled"
+        for btn in self.override_btns:
+            btn.state([state])
+        if self.tree.selection():
+            self._schedule_preview()
 
     def _show_row_menu(self, event: tk.Event) -> str:
         row = self.tree.identify_row(event.y)
@@ -1804,6 +2079,7 @@ class PickView(tk.Frame):
         else:
             reverse = not last_reverse if key == last_key else False
         self._sort = (key, reverse)
+        self._show_sort()
 
         def value(item: str) -> tuple[int, float, str]:
             # 數字照大小、文字照字母，沒有值的「-」排最後；同一欄可能混著數字和文字（資料夾叫 20260101 和 night2）
@@ -1818,6 +2094,12 @@ class PickView(tk.Frame):
         items = sorted(self.tree.get_children(), key=value, reverse=reverse)
         for i, item in enumerate(items):
             self.tree.move(item, "", i)
+
+    def _show_sort(self) -> None:
+        """欄位標題標出目前照哪一欄排：▲ 由小到大、▼ 由大到小（沒標就是照拍攝時間）。"""
+        for key, title, _width, _anchor in COLUMNS:
+            mark = "" if key != self._sort[0] else " ▼" if self._sort[1] else " ▲"
+            self.tree.heading(key, text=tr(title) + mark)
 
     # ------------------------------------------------------------------ 搬檔
 
@@ -2030,30 +2312,26 @@ def report_unexpected(exc_type: type[BaseException], exc: BaseException, tb: obj
 
 
 def _build_menubar(root: tk.Tk, view: PickView) -> None:
-    """選單列；換語言時要重建一次。
+    """Mac 的選單列；換語言時要重建一次。Windows 不放選單列：原生選單列沒辦法變深色，功能都在頂部列
+    （開啟、按版號設定檢查新版本）。
 
-    Mac：換掉 Tk 預設的英文選單，快捷鍵照慣例放在選單項目上（⌘O 開啟資料夾）；
+    換掉 Tk 預設的英文選單，快捷鍵照慣例放在選單項目上（⌘O 開啟資料夾）；
     「關於」顯示系統的關於視窗（版本、圖示取自 Info.plist），隱藏、結束由系統提供。
-    Windows：檔案、說明。「說明」裡可以關掉開啟時檢查新版本。
     """
     menubar = tk.Menu(root)
-    if IS_MAC:
-        app_menu = tk.Menu(menubar, name="apple", tearoff=False)
-        app_menu.add_command(label=tr("gui.menu.about"),
-                             command=lambda: root.tk.call("::tk::mac::standardAboutPanel"))
-        app_menu.add_separator()
-        menubar.add_cascade(menu=app_menu)
-    accel = "Command" if IS_MAC else "Ctrl"
+    app_menu = tk.Menu(menubar, name="apple", tearoff=False)
+    app_menu.add_command(label=tr("gui.menu.about"), command=lambda: root.tk.call("::tk::mac::standardAboutPanel"))
+    app_menu.add_separator()
+    menubar.add_cascade(menu=app_menu)
     file_menu = tk.Menu(menubar, tearoff=False)
-    file_menu.add_command(label=tr("gui.menu.open"), accelerator=f"{accel}-O", command=view.ask_open)
+    file_menu.add_command(label=tr("gui.menu.open"), accelerator="Command-O", command=view.ask_open)
     menubar.add_cascade(label=tr("gui.menu.file"), menu=file_menu)
-    if IS_MAC:
-        edit_menu = tk.Menu(menubar, tearoff=False)
-        edit_menu.add_command(label=tr("gui.menu.copy"), accelerator="Command-C", command=view.copy)
-        edit_menu.add_command(label=tr("gui.menu.select_all"), accelerator="Command-A", command=view.select_all)
-        menubar.add_cascade(label=tr("gui.menu.edit"), menu=edit_menu)
-        menubar.add_cascade(label=tr("gui.menu.window"), menu=tk.Menu(menubar, name="window"))
-    help_menu = tk.Menu(menubar, tearoff=False, **({"name": "help"} if IS_MAC else {}))
+    edit_menu = tk.Menu(menubar, tearoff=False)
+    edit_menu.add_command(label=tr("gui.menu.copy"), accelerator="Command-C", command=view.copy)
+    edit_menu.add_command(label=tr("gui.menu.select_all"), accelerator="Command-A", command=view.select_all)
+    menubar.add_cascade(label=tr("gui.menu.edit"), menu=edit_menu)
+    menubar.add_cascade(label=tr("gui.menu.window"), menu=tk.Menu(menubar, name="window"))
+    help_menu = tk.Menu(menubar, tearoff=False, name="help")
     help_menu.add_checkbutton(label=tr("gui.menu.check_updates"), variable=view.update_check_var)
     help_menu.add_command(label=tr("gui.menu.releases"), command=lambda: webbrowser.open(update.RELEASES_URL))
     menubar.add_cascade(label=tr("gui.menu.help"), menu=help_menu)
@@ -2084,23 +2362,25 @@ def main(argv: list[str] | None = None) -> int:
             pass
     scale = root.winfo_fpixels("1i") / 96.0
     # 螢幕放不下完整大小（例如 13 吋 MacBook Air 的 1470×956）就縮到螢幕裡
-    width = min(int(1320 * scale), root.winfo_screenwidth() - int(40 * scale))
+    width = min(int(1400 * scale), root.winfo_screenwidth() - int(40 * scale))
     height = min(int(900 * scale), root.winfo_screenheight() - int(110 * scale))
     root.geometry(f"{width}x{height}")
-    root.minsize(int(1080 * scale), int(720 * scale))
-    root.configure(bg=Darkroom.canvas)
+    root.minsize(min(width, int(1080 * scale)), min(height, int(720 * scale)))
+    root.configure(bg=Darkroom.list_bg)
     root.title(f"{APP_NAME} {__version__}")
 
     def change_language(lang: str) -> None:
         set_language(lang)
         save_settings(language=lang)
         view.rebuild()
-        _build_menubar(root, view)  # 選單文字跟著換
+        if IS_MAC:
+            _build_menubar(root, view)  # 選單文字跟著換
 
     view = PickView(root, root, argv[0] if argv else None, on_language=change_language)
     view.pack(fill="both", expand=True)
-    _build_menubar(root, view)
-    if not IS_MAC:  # Mac 的 ⌘O 由選單列處理
+    if IS_MAC:  # Mac 的 ⌘O 由選單列處理
+        _build_menubar(root, view)
+    else:
         root.bind_all("<Control-o>", lambda _e: view.ask_open())
 
     def on_close() -> None:

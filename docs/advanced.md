@@ -221,8 +221,8 @@ python packaging/build_exe.py
 
 打包完會自動用合成星場跑一次打包好的程式，確認量測（含多核心）與畫圖正常。
 
-PyInstaller 不能跨平台打包，Mac 版要在 Mac 上打包：發布 Release 時 GitHub Actions 會用雲端 Mac
-自動打包並附到 Release 上（`.github/workflows/build-macos.yml`），也可以在 Actions 頁面手動執行。
+PyInstaller 不能跨平台打包，Mac 版要在 Mac 上打包。發布 Release 時 GitHub Actions 會在雲端自動打包 Windows、Mac 兩版
+並附到 Release 上（`.github/workflows/build-windows.yml`、`build-macos.yml`），也可以在 Actions 頁面手動執行。
 
 圖示和 Logo 由 `packaging/make_assets.py` 產生。介面文字（繁體中文 / English）都在
 `src/astro_light_selector/i18n.py`，介面語言、面板收合、權重等設定存在系統的應用程式設定資料夾
@@ -249,7 +249,8 @@ apu-pick/
 │   ├── rawfile.py     # 單眼 RAW 讀取
 │   ├── sky.py         # 目標仰角、月亮（從 header 算）
 │   ├── preview.py     # 預覽縮圖（自動拉伸）、亮度直方圖
-│   ├── detail.py      # 清單旁的「資訊」「直方圖」「像場」內容
+│   ├── detail.py      # 清單旁的「資訊」「直方圖」「像場」：文字與數字
+│   ├── detail_plot.py # 同上，直方圖與像場的圖
 │   ├── field.py       # 像場分析（傾斜、場曲、星點拉長方向、照片九宮格）
 │   ├── update.py      # 新版本提醒（查 GitHub 的最新 Release）
 │   ├── errorlog.py    # 沒預期到的錯誤記到設定資料夾的 error.log
@@ -264,12 +265,15 @@ apu-pick/
 │   ├── pipeline.py    # 量測 → 分組 → 挑片流程（命令列、視窗共用）
 │   ├── cli.py         # 命令列介面
 │   ├── gui.py         # 視窗介面
+│   ├── darkroom.py    # 視窗元件（步驟欄、卡片面板、滑桿、圓環…）
+│   ├── theme.py       # 色票與尺寸（視窗和圖表共用）
+│   ├── api.py         # 給其他程式呼叫的公開介面
 │   ├── i18n.py        # 介面文字（繁體中文 / English）
 │   ├── settings.py    # 使用者設定（介面語言、權重…）
 │   └── assets/        # 程式圖示
 ├── packaging/         # 打包：build_exe.py、進入點、圖示與 Logo 產生
 ├── docs/              # 進階說明、截圖、Logo
-├── .github/workflows/ # 雲端打包 Mac 版
+├── .github/workflows/ # 雲端測試、打包 Windows 與 Mac 版
 ├── tests/
 └── requirements.txt
 ```

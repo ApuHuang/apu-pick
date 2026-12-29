@@ -151,16 +151,32 @@ def thumbnail(preview: Preview, max_width: int, max_height: int) -> Image.Image:
     return img
 
 
-def closeup(preview: Preview, cx: float, cy: float, size: int, zoom: int = 2) -> Image.Image:
-    """以 (cx, cy)（0~1 的相對位置）為中心裁一塊 size×size，再放大 zoom 倍（最近鄰，看得出星形）。
+def _closeup_window(preview: Preview, cx: float, cy: float, width: int, height: int) -> tuple[int, int, int, int]:
+    """放大的是 preview.image 的哪一塊（x0, y0, x1, y1）；太靠邊時往內移，不裁到外面。"""
+    h, w = preview.image.shape[:2]
+    half_w, half_h = width // 2, height // 2
+    x = int(np.clip(cx * w, half_w, max(half_w, w - half_w)))
+    y = int(np.clip(cy * h, half_h, max(half_h, h - half_h)))
+    return max(0, x - half_w), max(0, y - half_h), min(w, x + half_w), min(h, y + half_h)
+
+
+def closeup_box(preview: Preview, cx: float, cy: float, size: int, height: int | None = None
+                ) -> tuple[float, float, float, float]:
+    """closeup() 裁的範圍，換成整張照片上 0~1 的相對位置（在縮圖上畫框用）。"""
+    h, w = preview.image.shape[:2]
+    x0, y0, x1, y1 = _closeup_window(preview, cx, cy, size, height or size)
+    return x0 / w, y0 / h, x1 / w, y1 / h
+
+
+def closeup(preview: Preview, cx: float, cy: float, size: int, zoom: int = 2, height: int | None = None
+            ) -> Image.Image:
+    """以 (cx, cy)（0~1 的相對位置）為中心裁一塊 size 寬、height 高（沒給就是正方形），再放大 zoom 倍
+    （最近鄰，看得出星形）。
 
     用灰階：單眼的色彩雜訊會干擾判斷，看星形只需要亮度。
     """
-    h, w = preview.image.shape[:2]
-    half = size // 2
-    x = int(np.clip(cx * w, half, max(half, w - half)))
-    y = int(np.clip(cy * h, half, max(half, h - half)))
-    crop = preview.image[max(0, y - half):y + half, max(0, x - half):x + half]
+    x0, y0, x1, y1 = _closeup_window(preview, cx, cy, size, height or size)
+    crop = preview.image[y0:y1, x0:x1]
     if crop.ndim == 3:
         crop = crop.mean(axis=2)
     img = to_pil(crop)

@@ -28,10 +28,12 @@ def settings_path() -> Path:
 
 
 def load_settings() -> dict:
+    """讀設定檔；沒有、壞掉、或內容不是一組設定（例如被改成別的東西）時當作還沒設定過。"""
     try:
-        return json.loads(settings_path().read_text(encoding="utf-8"))
+        data = json.loads(settings_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def save_settings(**values: object) -> None:

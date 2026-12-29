@@ -27,6 +27,7 @@ MAX_ATTEMPTS_PER_CELL = 120
 MIN_STARS_PER_CELL = 5     # 少於這麼多顆，這一區不算
 CORNERS = {"tl": (0, 0), "tr": (0, GRID - 1), "bl": (GRID - 1, 0), "br": (GRID - 1, GRID - 1)}
 TILE = 96                  # 九宮格每格從照片裁多大一塊（彩色相機是合成 super-pixel 之後的像素）
+FIELD_AVERAGE_FRAMES = 5   # 看「平均」時用分數最高的幾張保留片
 
 
 @dataclass

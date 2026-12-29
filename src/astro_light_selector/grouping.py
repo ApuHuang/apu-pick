@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -103,6 +104,18 @@ def _folder_of(f: FrameMetrics, root: Path | None) -> str:
             except ValueError:
                 pass
     return parent.name
+
+
+def short_labels(labels: Iterable[str]) -> dict[str, str]:
+    """{完整組名: 只留跟別組不一樣的那幾段}，畫面上放不下完整組名時用（例如每晚分開時只寫日期）。
+    只有一組時照原樣。"""
+    labels = list(labels)
+    if len(labels) < 2:
+        return {label: label for label in labels}
+    sep = tr("group.sep")
+    parts = {label: label.split(sep) for label in labels}
+    common = set.intersection(*(set(p) for p in parts.values()))
+    return {label: sep.join(p for p in parts[label] if p not in common) or label for label in labels}
 
 
 def group_frames(frames: list[FrameMetrics], keys: tuple[str, ...],
