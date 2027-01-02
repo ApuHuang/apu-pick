@@ -1,4 +1,6 @@
-"""不用開視窗就能驗證的介面細節：色票對比、組名與檔名的省略、放大圖的位置、設定檔壞掉時照樣能開。"""
+"""不用開視窗就能驗證的介面細節：色票對比、圖表的字型、組名與檔名的省略、放大圖的位置、設定檔壞掉時照樣能開。"""
+
+import sys
 
 import numpy as np
 import pytest
@@ -33,6 +35,21 @@ def test_text_is_readable_on_controls():
     pairs += [("#ffffff", getattr(D, name)) for name in ("prominent", "prominent_hover", "prominent_pressed")]
     for text, surface in pairs:
         assert _contrast(text, surface) >= 4.5, f"{text} 在 {surface} 上只有 {_contrast(text, surface):.1f}:1"
+
+
+@pytest.mark.skipif(sys.platform not in ("win32", "darwin"), reason="只支援 Windows 和 Mac")
+def test_chart_font_has_every_character():
+    """圖表只用字型清單裡第一個找得到的，缺的字會畫成方塊：介面上的每一個中文字它都要有。"""
+    pytest.importorskip("matplotlib")
+    from matplotlib import font_manager
+
+    from astro_light_selector import plot  # noqa: F401  匯入時設定圖表的字型
+    from astro_light_selector.i18n import _ZH
+
+    needed = {c for text in _ZH.values() for c in text if ord(c) >= 0x3000} | set("°…—")
+    path = font_manager.findfont(font_manager.FontProperties())
+    missing = needed - {chr(c) for c in font_manager.get_font(path).get_charmap()}
+    assert not missing, f"{path} 缺 {len(missing)} 個字：{''.join(sorted(missing))[:40]}"
 
 
 def test_short_labels_keep_only_what_differs():

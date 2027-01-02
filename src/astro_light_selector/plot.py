@@ -34,8 +34,11 @@ DARK = {
     "reject": Darkroom.reject, "threshold": Darkroom.beta, "legend": Darkroom.group_header,
 }
 
-# 中文字型：Windows 有微軟正黑體，Mac 有蘋方，其他平台找不到就用預設
-matplotlib.rcParams["font.sans-serif"] = ["Microsoft JhengHei", "PingFang TC", "Noto Sans CJK TC", "DejaVu Sans"]
+# 中文字型，matplotlib 只用第一個找得到的：Windows 是微軟正黑體，Mac 是蘋方。
+# 有的 Mac 找不到蘋方，就用系統內建的黑體、Arial Unicode MS；全都沒有才用預設，中文會變成方塊
+matplotlib.rcParams["font.sans-serif"] = [
+    "Microsoft JhengHei", "PingFang TC", "Heiti TC", "Arial Unicode MS", "Noto Sans CJK TC", "DejaVu Sans",
+]
 matplotlib.rcParams["axes.unicode_minus"] = False
 
 
