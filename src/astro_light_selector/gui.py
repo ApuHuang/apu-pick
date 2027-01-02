@@ -45,7 +45,7 @@ from .preview import Preview, closeup, closeup_box, make_preview, thumbnail
 from .report import (format_duration, kept_exposure, match_frames, read_csv, read_overrides, report_subfolders,
                      score_summary_lines, write_csv)
 from .scoring import DEFAULT_WEIGHTS, METRICS, ScoreConfig
-from .settings import load_settings, save_settings
+from .settings import choice, load_settings, number, save_settings, section
 
 ASSETS = Path(__file__).parent / "assets"
 ICON = ASSETS / "app.ico"
@@ -194,7 +194,9 @@ class PickView(tk.Frame):
         self.cancel = threading.Event()
         self.events: queue.Queue = queue.Queue()
         self._apply_job: str | None = None
+        self._report_job: str | None = None    # 按 K／X 之後，晚一點才存報表（_save_report_soon）
         self._sort = ("", False)
+        self._order: dict[str, int] = {}       # 清單照目前這一欄排序之前的先後：值一樣的照這個排
         self._found = 0                        # 開啟的資料夾裡有幾張影像（還沒量測時，歡迎畫面顯示）
         self._progress = (0, 0, 0.0)           # 量測到第幾張、共幾張、約剩幾秒
         self._progress_dirty = False
@@ -214,22 +216,13 @@ class PickView(tk.Frame):
 
         self.lang_var = tk.StringVar(value=get_language())
         # 門檻方式與數值、分組開關：記住上次用的（settings.json 的 threshold、group_keys）
-        remembered = load_settings()
-        th = remembered.get("threshold") if isinstance(remembered.get("threshold"), dict) else {}
-
-        def number(key: str, default: float, low: float, high: float) -> float:
-            try:
-                v = float(th.get(key, default))
-            except (TypeError, ValueError):
-                return default
-            return v if low <= v <= high else default
-
-        method = th.get("method")
-        self.method_var = tk.StringVar(value=method if method in ("auto", "min_score", "keep_best") else "auto")
-        self.pass_var = tk.DoubleVar(value=number("pass", 80, 50, 100))
-        self.min_score_var = tk.DoubleVar(value=number("min_score", 85, 0, 100))
-        self.keep_best_var = tk.DoubleVar(value=number("keep_best", 70, 10, 100))
-        keys = remembered.get("group_keys")
+        saved = load_settings()
+        th = section(saved, "threshold")
+        self.method_var = tk.StringVar(value=choice(th, "method", ("auto", "min_score", "keep_best"), "auto"))
+        self.pass_var = tk.DoubleVar(value=number(th, "pass", 80, 50, 100))
+        self.min_score_var = tk.DoubleVar(value=number(th, "min_score", 85, 0, 100))
+        self.keep_best_var = tk.DoubleVar(value=number(th, "keep_best", 70, 10, 100))
+        keys = saved.get("group_keys")
         keys = [k for k in keys if k in GROUP_KEYS] if isinstance(keys, list) else list(DEFAULT_GROUP_KEYS)
         self.group_filter_var = tk.BooleanVar(value="filter" in keys)
         self.group_exposure_var = tk.BooleanVar(value="exposure" in keys)
@@ -239,7 +232,7 @@ class PickView(tk.Frame):
         # 包含子資料夾：開資料夾時自動判斷（本身沒影像、子資料夾有；或上次的報表有子資料夾），也可以自己切換
         self.recursive_var = tk.BooleanVar(value=False)
         self._setting_folder = False
-        self.exposure_tol_var = tk.DoubleVar(value=float(load_settings().get("exposure_tolerance", EXPOSURE_TOLERANCE)))
+        self.exposure_tol_var = tk.DoubleVar(value=number(saved, "exposure_tolerance", EXPOSURE_TOLERANCE, 0, 1e6))
         self.workers_var = tk.IntVar(value=default_workers())
         # 監看資料夾：拍攝時定時檢查，新檔案寫完就量測；每次開資料夾都從關閉開始
         self.watch_var = tk.BooleanVar(value=False)
@@ -250,8 +243,9 @@ class PickView(tk.Frame):
         self.update_check_var = tk.BooleanVar(value=update.enabled())
         self.update_check_var.trace_add("write", lambda *_: self.set_update_check(bool(self.update_check_var.get())))
         # 整理檔案：依哪些參數分資料夾（記住上次勾的）
-        organize_keys = load_settings().get("organize_keys") or list(DEFAULT_ORGANIZE_KEYS)
-        self.organize_vars = {k: tk.BooleanVar(value=k in organize_keys) for k in ORGANIZE_KEYS}
+        keys = saved.get("organize_keys")
+        keys = [k for k in ORGANIZE_KEYS if k in keys] if isinstance(keys, list) else []
+        self.organize_vars = {k: tk.BooleanVar(value=k in (keys or DEFAULT_ORGANIZE_KEYS)) for k in ORGANIZE_KEYS}
         # 趨勢圖只在看得到時才畫（清單上連按 K / X 時不用每次重畫）；_plot_order 是圖上第 i 個點是哪一張
         self._plot_dirty = False
         self._plot_order: list = []
@@ -263,26 +257,24 @@ class PickView(tk.Frame):
         self._preview_center = (0.5, 0.5)
         self._preview_job: str | None = None
         # 預覽區的分頁（預覽／資訊／直方圖），直方圖看拉伸後或拉伸前、分色或合成亮度；都記住上次選的
-        saved = load_settings()
-        self.pane_var = tk.StringVar(value=saved.get("preview_pane", "preview"))
-        self.hist_stretch_var = tk.StringVar(value=saved.get("hist_stretch", "stretched"))
-        self.hist_channel_var = tk.StringVar(value=saved.get("hist_channels", "rgb"))
+        self.pane_var = tk.StringVar(value=choice(saved, "preview_pane", ("preview", "info", "hist", "field"),
+                                                  "preview"))
+        self.hist_stretch_var = tk.StringVar(value=choice(saved, "hist_stretch", ("stretched", "linear"), "stretched"))
+        self.hist_channel_var = tk.StringVar(value=choice(saved, "hist_channels", ("rgb", "lum"), "rgb"))
         # 像場：看單張或最好幾張保留片的平均；量過的留著（換資料夾才清掉）
-        self.field_mode_var = tk.StringVar(value=saved.get("field_mode", "single"))
+        self.field_mode_var = tk.StringVar(value=choice(saved, "field_mode", ("single", "average"), "single"))
         # 像場怎麼畫：實際照片的九宮格，或像場四邊形
-        self.field_view_var = tk.StringVar(value=saved.get("field_view") if saved.get("field_view") in ("grid", "quad")
-                                           else "grid")
+        self.field_view_var = tk.StringVar(value=choice(saved, "field_view", ("grid", "quad"), "grid"))
         self._field_cache: dict[str, object] = {}
         self._field_running: set[str] = set()
         self.folder_var = tk.StringVar()
         self.reject_var = tk.StringVar()
         self.status_var = tk.StringVar()
         self.summary_var = tk.StringVar()
-        settings = load_settings()
-        self.panel_state: dict[str, bool] = dict(settings.get("panel", {}))
+        self.panel_state: dict[str, bool] = dict(section(saved, "panel"))
         # 權重滑桿存 0~100 的相對值；上次自訂過就沿用
-        saved = settings.get("weights") or {}
-        self.weight_vars = {m: tk.DoubleVar(value=float(saved.get(m, DEFAULT_WEIGHTS[m] * 100)))
+        weights = section(saved, "weights")
+        self.weight_vars = {m: tk.DoubleVar(value=number(weights, m, DEFAULT_WEIGHTS[m] * 100, 0, 1e6))
                             for m in METRICS}
 
         self._scale = root.winfo_fpixels("1i") / 96.0
@@ -472,11 +464,7 @@ class PickView(tk.Frame):
     def _panel_width(self) -> float:
         """右側面板寬度（未乘縮放），拖曳調整過的記在設定檔 panel_width。"""
         D = Darkroom
-        try:
-            width = float(load_settings().get("panel_width", D.panel_width))
-        except (TypeError, ValueError):
-            width = D.panel_width
-        return max(D.panel_width, min(D.panel_max, width))
+        return max(D.panel_width, min(D.panel_max, number(load_settings(), "panel_width", D.panel_width, 0, 1e6)))
 
     def set_panel_width(self, width: float, save: bool = True) -> None:
         self._panel_wanted = max(Darkroom.panel_width, min(Darkroom.panel_max, float(width)))
@@ -1009,7 +997,8 @@ class PickView(tk.Frame):
     def _load_preview(self) -> None:
         self._preview_job = None
         selected = self.tree.selection()
-        if not selected:
+        if not selected:  # 只看淘汰片而清單空了：右邊留著剛才那一張，判定換成新的
+            self._refresh_detail()
             return
         name = selected[0]
         self._preview_name = name
@@ -1448,7 +1437,7 @@ class PickView(tk.Frame):
         self.reject_var.set(str(path) if path else "")
         folder = self._folder()
         if folder is not None:
-            saved = dict(load_settings().get("reject_dirs") or {})
+            saved = section(load_settings(), "reject_dirs")
             if path:
                 saved[str(folder.resolve())] = str(path)
             else:
@@ -1466,6 +1455,7 @@ class PickView(tk.Frame):
 
     def _set_folder(self, folder: Path, recursive: bool | None = None) -> None:
         """開啟資料夾。recursive=None 時自動判斷要不要包含子資料夾。"""
+        self._flush_report()  # 上一個資料夾剛改的手動決定
         if folder.is_file() and is_image(folder):
             folder = folder.parent  # 拖一張 FITS 進來也行
         if recursive is None:
@@ -1478,8 +1468,8 @@ class PickView(tk.Frame):
             self._setting_folder = False
         self.watch_var.set(False)  # 換資料夾就停止監看，要監看新的資料夾再自己打開
         self.folder_var.set(str(folder))
-        saved = (load_settings().get("reject_dirs") or {}).get(str(folder.resolve())) if folder.is_dir() else None
-        self.reject_var.set(saved or "")
+        saved = section(load_settings(), "reject_dirs").get(str(folder.resolve())) if folder.is_dir() else None
+        self.reject_var.set(saved if isinstance(saved, str) else "")
         self.frames, self.selection = [], None
         self.overrides = read_overrides(folder / REPORT_NAME) if folder.is_dir() else {}
         self._previews.clear()
@@ -1523,6 +1513,7 @@ class PickView(tk.Frame):
         self._set_folder(folder, self._recursive())
 
     def _load_report(self) -> None:
+        self._flush_report()
         folder, reject_dir = self._folder(), self._reject_dir()
         if folder is None:
             return
@@ -1781,13 +1772,28 @@ class PickView(tk.Frame):
         self._apply()
         self._save_report()
 
+    REPORT_DELAY_MS = 1000
+
     def _save_report(self) -> None:
+        if self._report_job is not None:
+            self.after_cancel(self._report_job)
+            self._report_job = None
         folder = self._folder()
         if folder is not None and self.selection is not None:
             try:
                 write_csv(self.selection.decisions, folder / REPORT_NAME, root=folder)
             except OSError as exc:
                 messagebox.showwarning(APP_NAME, tr("gui.warn.report_save", error=exc))
+
+    def _save_report_soon(self) -> None:
+        """1 秒後存報表，這 1 秒內改的一起存：在清單上一張一張按 K／X 時，不要每按一次就寫一次檔。"""
+        if self._report_job is None:  # 已經排了就不要再往後延，不然一直按會一直沒存
+            self._report_job = self.after(self.REPORT_DELAY_MS, self._save_report)
+
+    def _flush_report(self) -> None:
+        """剛按的 K／X 還沒存進報表的話現在就存：讀報表、換資料夾、搬檔案、關閉之前都要先呼叫。"""
+        if self._report_job is not None:
+            self._save_report()
 
     # ------------------------------------------------------------------ 挑片
 
@@ -1829,8 +1835,13 @@ class PickView(tk.Frame):
             keys.append("folder")
         return tuple(keys)
 
-    def _apply(self) -> None:
-        self._apply_job = None
+    def _apply(self, overrides_only: bool = False) -> None:
+        """照目前的門檻、權重、分組重新判定，更新畫面。
+
+        overrides_only：只有手動覆寫變了（按 K／X／A）。設定沒變，不用再存一次；清單只改有變的那幾列。
+        """
+        if not overrides_only:
+            self._apply_job = None
         if not self.frames:
             return
         weights = self._weights()
@@ -1847,10 +1858,12 @@ class PickView(tk.Frame):
             tolerance = max(0.0, float(self.exposure_tol_var.get()))
         except (tk.TclError, ValueError):
             tolerance = EXPOSURE_TOLERANCE
-        save_settings(weights=weights, exposure_tolerance=tolerance, group_keys=list(self._group_keys()),
-                      threshold={"method": self.method_var.get(), "pass": float(self.pass_var.get()),
-                                 "min_score": float(self.min_score_var.get()),
-                                 "keep_best": float(self.keep_best_var.get())})
+        if not overrides_only:
+            save_settings(weights=weights, exposure_tolerance=tolerance, group_keys=list(self._group_keys()),
+                          threshold={"method": self.method_var.get(), "pass": float(self.pass_var.get()),
+                                     "min_score": float(self.min_score_var.get()),
+                                     "keep_best": float(self.keep_best_var.get())})
+        before = self.selection
         self.selection = sel = decide(self.frames, self._group_keys(), "score", cfg, exposure_tolerance=tolerance,
                                       overrides=self.overrides, root=self._folder())
         n, kept = len(sel.decisions), sel.n_keep
@@ -1886,7 +1899,8 @@ class PickView(tk.Frame):
         self._set_summary_text(lines)
         self._plot_dirty = True
         self._draw_plot()
-        self._fill_table()
+        if not (overrides_only and self._update_rows(before)):
+            self._fill_table()
         self._update_result_view()
         self._update_buttons()
 
@@ -1998,7 +2012,6 @@ class PickView(tk.Frame):
         if width != self._file_width:  # 同一批片只調一次，使用者自己拉過的欄寬不要改回去
             self._file_width = width
             self.tree.column("file", width=width)
-        keep_text, reject_text = tr("term.keep"), tr("term.reject")
         folder = self._folder()
         for d in rows:
             if self.only_reject_var.get() and d.keep:
@@ -2007,21 +2020,60 @@ class PickView(tk.Frame):
             # 子資料夾模式下單眼的檔名常常每晚重複，清單用相對路徑當代號
             key = frame_key(m.file, folder)
             sub = key.rpartition("/")[0]
-            result = keep_text if d.keep else reject_text
-            if d.override:
-                result = f"✎ {result}"  # 手動覆寫
+            v = self._decision_columns(d)
             self.tree.insert("", "end", iid=key, tags=() if d.keep else ("reject",), values=(
-                shown[Path(m.file).name], sub, result, _fmt(d.score, ".1f"),
+                shown[Path(m.file).name], sub, v["result"], v["score"],
                 _fmt(m.fwhm, ".2f"), _fmt(m.eccentricity, ".2f"), m.n_stars, _fmt(m.background, ".0f"),
-                _fmt(m.snr, ".1f"), _fmt(m.altitude, ".0f"), _fmt(m.moon_alt, ".0f"),
-                d.group, "; ".join(str(r) for r in d.reasons)))
+                _fmt(m.snr, ".1f"), _fmt(m.altitude, ".0f"), _fmt(m.moon_alt, ".0f"), v["group"], v["reason"]))
+        self._order = {key: i for i, key in enumerate(self.tree.get_children())}
         if self._sort[0]:
             self._sort_by(self._sort[0], toggle=False)
         keep = [iid for iid in selected if self.tree.exists(iid)]
         if keep:
             self.tree.selection_set(keep)
+        self._show_list_empty()
+
+    def _show_list_empty(self) -> None:
+        """清單空了（只看淘汰片，而一張都沒淘汰）：寫明沒有，不要留一片空白。"""
         if not self.tree.get_children():
             self.list_empty.place(relx=0.5, rely=0.4, anchor="center")
+
+    @staticmethod
+    def _decision_columns(d) -> dict[str, str]:
+        """清單上跟判定有關的幾欄：{欄位: 文字}。其他欄是量測值，判定變了也不會變。"""
+        result = tr("term.keep") if d.keep else tr("term.reject")
+        return {"result": f"✎ {result}" if d.override else result,  # ✎：手動覆寫
+                "score": _fmt(d.score, ".1f"), "group": d.group, "reason": "; ".join(str(r) for r in d.reasons)}
+
+    def _update_rows(self, before: Selection | None) -> bool:
+        """同一批片、只有幾張的判定變了：只改那幾列（一千多張整份重填要 0.1 秒，連按 K／X 會頓）。
+
+        看到的清單跟整份重填一樣。有列要加進來時做不到，什麼都不改、回傳 False。
+        """
+        now = self.selection
+        if before is None or [id(d.metrics) for d in before.decisions] != [id(d.metrics) for d in now.decisions]:
+            return False
+        folder, only_reject = self._folder(), self.only_reject_var.get()
+        changed = {frame_key(new.metrics.file, folder): new
+                   for old, new in zip(before.decisions, now.decisions) if old != new}
+        gone = {key for key, d in changed.items() if only_reject and d.keep}
+        if not all(self.tree.exists(key) for key in changed if key not in gone):
+            return False
+        moved = False
+        for key, d in changed.items():
+            if key in gone:
+                if self.tree.exists(key):
+                    self.tree.delete(key)
+                continue
+            for column, text in self._decision_columns(d).items():
+                if self.tree.set(key, column) != text:
+                    self.tree.set(key, column, text)
+                    moved = moved or column == self._sort[0]
+            self.tree.item(key, tags=() if d.keep else ("reject",))
+        if moved:
+            self._sort_by(self._sort[0], toggle=False)
+        self._show_list_empty()
+        return True
 
     def _selection_changed(self) -> None:
         """清單選取換了：沒選到片時手動決定的按鈕不能按，有選就載入預覽。"""
@@ -2040,7 +2092,7 @@ class PickView(tk.Frame):
         return "break"
 
     def _set_override(self, choice: str | None) -> None:
-        """把清單上選取的片強制保留 / 強制淘汰（choice=None 改回自動），並馬上存進報表。"""
+        """把清單上選取的片強制保留 / 強制淘汰（choice=None 改回自動），1 秒內存進報表。"""
         names = list(self.tree.selection())
         if not names or self.selection is None:
             return
@@ -2049,8 +2101,9 @@ class PickView(tk.Frame):
                 self.overrides.pop(name, None)
             else:
                 self.overrides[name] = choice
-        self._apply()
-        self._save_report()
+        self._apply(overrides_only=True)
+        self._save_report_soon()
+        self._schedule_preview()  # 還選著同一張時，「資訊」要換成新的判定
 
     def _key_override(self, event: tk.Event, choice: str | None) -> str | None:
         """清單上按 K / X / A：跟按「強制保留／強制淘汰／改回自動」一樣；只選一張時接著選下一張。"""
@@ -2059,20 +2112,23 @@ class PickView(tk.Frame):
         selected = self.tree.selection()
         if not selected:
             return "break"
-        following = None
-        if len(selected) == 1:
-            items = self.tree.get_children()
-            i = items.index(selected[0])
-            following = items[i + 1] if i + 1 < len(items) else None
+        # 先記住旁邊是哪兩張：改完之後排序可能變了，只看淘汰片時改成保留的列會不見
+        items = self.tree.get_children()
+        following = items[items.index(selected[-1]) + 1:][:1]
+        previous = items[:items.index(selected[0])][-1:]
         self._set_override(choice)
-        if following is not None and self.tree.exists(following):
-            self.tree.selection_set(following)
-            self.tree.focus(following)
-            self.tree.see(following)
+        if len(selected) > 1 and self.tree.selection():
+            return "break"  # 一次改很多張：還在清單裡的繼續選著
+        # 沒有下一張就留在原地，連自己都不見了才選前一張
+        target = next((key for key in (*following, *selected, *previous) if self.tree.exists(key)), None)
+        if target is not None:
+            self.tree.selection_set(target)
+            self.tree.focus(target)
+            self.tree.see(target)
         return "break"
 
     def _sort_by(self, key: str, toggle: bool = True) -> None:
-        """點欄位標題排序，同一欄再點一次反過來；toggle=False 用在重填清單後照原本的排序。"""
+        """點欄位標題排序，同一欄再點一次反過來；toggle=False 用在清單內容變了之後照原本的排序。"""
         last_key, last_reverse = self._sort
         if not toggle:
             reverse = last_reverse
@@ -2091,7 +2147,10 @@ class PickView(tk.Frame):
             except ValueError:
                 return (1, 0.0, v.lower())
 
-        items = sorted(self.tree.get_children(), key=value, reverse=reverse)
+        items = self.tree.get_children()
+        if toggle and key != last_key:  # 換一欄排：值一樣的維持目前的先後；同一欄反過來排不算
+            self._order = {item: i for i, item in enumerate(items)}
+        items = sorted(sorted(items, key=self._order.__getitem__), key=value, reverse=reverse)
         for i, item in enumerate(items):
             self.tree.move(item, "", i)
 
@@ -2104,6 +2163,7 @@ class PickView(tk.Frame):
     # ------------------------------------------------------------------ 搬檔
 
     def _move(self) -> None:
+        self._flush_report()
         sel, reject_dir, folder = self.selection, self._reject_dir(), self._folder()
         if sel is None or folder is None:
             return
@@ -2154,6 +2214,7 @@ class PickView(tk.Frame):
         self._status(text)
 
     def _restore(self) -> None:
+        self._flush_report()
         reject_dir, folder = self._reject_dir(), self._folder()
         if folder is None:
             return
@@ -2184,6 +2245,7 @@ class PickView(tk.Frame):
 
     def _organize(self) -> None:
         """依勾選的參數把影像搬進子資料夾（例如 ASI2600MC/Ha/300s/），報表、手動覆寫跟著換位置。"""
+        self._flush_report()
         folder = self._folder()
         if folder is None or not self.frames or self.is_busy():
             return
@@ -2223,6 +2285,7 @@ class PickView(tk.Frame):
         self._status(lambda: tr("gui.organize.done", n=n, k=k))
 
     def _undo_organize(self) -> None:
+        self._flush_report()
         folder = self._folder()
         if folder is None or self.is_busy():
             return
@@ -2277,8 +2340,9 @@ class PickView(tk.Frame):
         self._update_buttons()
 
     def close(self) -> None:
-        """取消背景工作、停掉排程。呼叫端接著 destroy() 這個 View；整合版關掉分頁後請在主執行緒 gc.collect()，
+        """存好還沒寫的報表、取消背景工作、停掉排程。呼叫端接著 destroy() 這個 View；整合版關掉分頁後請在主執行緒 gc.collect()，
         不然 View 的 Tk 變數可能在背景執行緒被 Python 的循環回收釋放（tkinter 會忽略，但不乾淨）。"""
+        self._flush_report()
         self.cancel.set()
         for job in (self._poll_job, self._apply_job, self._watch_job, self._preview_job):
             if job is not None:
@@ -2345,8 +2409,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
-    lang = load_settings().get("language")
-    if lang in LANGUAGES:
+    lang = choice(load_settings(), "language", LANGUAGES, None)
+    if lang is not None:
         set_language(lang)
     enable_dpi_awareness()
     root = tk.Tk()

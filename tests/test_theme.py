@@ -86,3 +86,20 @@ def test_broken_settings_file_counts_as_empty(content: str, tmp_path, monkeypatc
     assert settings.load_settings() == {}
     settings.save_settings(language="en")        # 存得回去，下次就正常了
     assert settings.load_settings() == {"language": "en"}
+
+
+def test_settings_of_the_wrong_type_fall_back_to_the_default():
+    from astro_light_selector.settings import choice, number, section
+
+    for bad in (None, "很多", "", [2], {"s": 2}, float("nan"), float("inf"), -1, 31, 10 ** 400):
+        assert number({"v": bad}, "v", 2.0, 0, 30) == 2.0
+    assert number({}, "v", 2.0, 0, 30) == 2.0
+    assert number({"v": 0}, "v", 2.0, 0, 30) == 0 and number({"v": "7.5"}, "v", 2.0, 0, 30) == 7.5
+    for bad in (None, 5, "c", ["a"], {"a": 1}):
+        assert choice({"v": bad}, "v", ("a", "b"), "a") == "a"
+        assert choice({"v": bad}, "v", {"a": 1, "b": 2}, None) is None
+    assert choice({"v": "b"}, "v", ("a", "b"), "a") == "b"
+    assert section({"v": {"x": 1}}, "v") == {"x": 1}
+    for data in (None, 5, "文字", [1], {}, {"v": [1]}, {"v": None}):     # 整組都不是
+        assert section(data, "v") == {}
+        assert number(data, "w", 2.0, 0, 30) == 2.0 and choice(data, "w", ("a", "b"), "b") == "b"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 from .fileio import atomic_write
@@ -46,3 +47,28 @@ def save_settings(**values: object) -> None:
             fh.write(json.dumps(data, ensure_ascii=False, indent=2))
     except OSError:
         pass
+
+
+# 設定檔可能被手動改過，內容不一定是程式寫的：下面三個讀出來的一定能用，型別不對、超出範圍就當作沒設定過。
+# data 是 load_settings() 或其中一組設定，是什麼型別都可以
+
+
+def number(data: object, key: str, default: float, low: float, high: float) -> float:
+    """設定裡的一個數字，要在 low～high 之間。"""
+    try:
+        v = float(data.get(key, default))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return default
+    return v if low <= v <= high else default
+
+
+def choice(data: object, key: str, options: Iterable[str], default: str | None) -> str | None:
+    """設定裡的一個選項，要是 options 其中一個。"""
+    v = data.get(key) if isinstance(data, dict) else None
+    return v if v in tuple(options) else default
+
+
+def section(data: object, key: str) -> dict:
+    """設定裡的一組設定，例如各項權重、每個資料夾的淘汰片資料夾。"""
+    v = data.get(key) if isinstance(data, dict) else None
+    return v if isinstance(v, dict) else {}

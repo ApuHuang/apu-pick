@@ -283,6 +283,7 @@ def test_gui_manual_override(tmp_path: Path, make_app):
     assert not by_name()[good].keep and str(by_name()[good].reasons[0]) == "手動淘汰"
     assert app.tree.set(bad, "result").startswith("✎")
     assert app.metrics["manual"].value.cget("text") == "2"
+    _pump(root, lambda: app._report_job is None)  # 晚一點才寫進報表
     with (tmp_path / "selection_report.csv").open(encoding="utf-8-sig", newline="") as fh:
         saved = {r["file"]: r["override"] for r in csv.DictReader(fh)}
     assert saved[bad] == "keep" and saved[good] == "reject"
@@ -968,3 +969,273 @@ def test_gui_version_menu(tmp_path: Path, make_app, monkeypatch, isolated_settin
     assert app.update_check_var.get() is False and settings["check_updates"] is False
     menu.invoke(1)
     assert opened == [update.RELEASES_URL]
+
+
+def _key(app, choice: str | None) -> None:
+    """在清單上按一下 K（keep）、X（reject）或 A（None）。"""
+    from types import SimpleNamespace
+
+    app._key_override(SimpleNamespace(state=0), choice)
+
+
+def test_gui_keys_never_leave_the_list_without_a_selection(tmp_path: Path, make_app):
+    """「只看淘汰片」時按 K 的那一列會不見：接著選下一張，沒有下一張就選前一張。平常按到最後一張就留在原地。"""
+    make_session(tmp_path)
+    app = _measured(make_app, tmp_path)
+    tree = app.tree
+
+    def chosen() -> tuple:
+        return tree.selection(), tree.focus()  # 方向鍵是從 focus 那一列開始走的，兩個要一致
+
+    app.only_reject_var.set(True)
+    first, middle, last = tree.get_children()
+    tree.selection_set(last)
+    _key(app, "keep")
+    assert tree.get_children() == (first, middle) and chosen() == ((middle,), middle)
+    tree.selection_set(first)
+    _key(app, "keep")
+    assert tree.get_children() == (middle,) and chosen() == ((middle,), middle)
+    _key(app, "keep")  # 全部留下了：清單空了，不出錯
+    assert tree.get_children() == () and chosen() == ((), "")
+    assert app.list_empty.winfo_manager() == "place"
+
+    # 一次改很多張也一樣：全都不見了就選旁邊那一張
+    app.overrides.clear()
+    app._apply()
+    tree.selection_set((first, middle))
+    _key(app, "keep")
+    assert tree.get_children() == (last,) and chosen() == ((last,), last)
+
+    app.only_reject_var.set(False)
+    end = tree.get_children()[-1]
+    tree.selection_set(end)
+    _key(app, "reject")
+    assert app.overrides[end] == "reject" and chosen() == ((end,), end)
+    some = tree.get_children()[:3]
+    tree.selection_set(some)
+    _key(app, "reject")
+    assert tree.selection() == some  # 還在清單裡的繼續選著，按 A 可以整批改回來
+
+
+def test_gui_override_updates_only_the_rows_that_changed(tmp_path: Path, make_app, monkeypatch):
+    """按 K／X 只改有變的那幾列（一千多張時整份重填會頓），看到的清單要跟整份重填一模一樣。"""
+    make_session(tmp_path)
+    app = _measured(make_app, tmp_path)
+    tree, refill, refills = app.tree, app._fill_table, []
+    monkeypatch.setattr(app, "_fill_table", lambda: (refills.append(1), refill()))
+
+    def shown() -> tuple:
+        rows = [(key, tree.item(key, "values"), tree.item(key, "tags")) for key in tree.get_children()]
+        return rows, tree.selection(), app.list_empty.winfo_manager()
+
+    def same_as_refilled() -> None:
+        now = shown()
+        refill()
+        assert shown() == now
+
+    for column in ("", "result", "score", "reason"):
+        for clicks in (1, 2):  # 同一欄點兩次就是由大到小
+            for only_reject in (False, True):
+                app.overrides.clear()
+                app._sort = ("", False)
+                app.only_reject_var.set(only_reject)
+                app._apply()
+                for _ in range(clicks if column else 0):
+                    app._sort_by(column)
+                for check_each in (False, True):  # 先連續改好幾張才比：每一步都重填的話，先後記錯了會被蓋掉
+                    refills.clear()
+                    for i, choice in ((-1, "keep"), (0, "reject"), (1, "keep"), (0, None), (0, "keep")):
+                        items = tree.get_children()
+                        if items:
+                            tree.selection_set(items[min(i, len(items) - 1)])
+                            app._set_override(choice)
+                        if check_each:
+                            same_as_refilled()
+                    if tree.get_children():
+                        tree.selection_set(tree.get_children()[:4])  # 一次改很多張
+                        app._set_override("reject")
+                    same_as_refilled()
+                    assert not refills
+
+    # 先照 FWHM、再照結果排：按 X 再按 A 會回到原來的位置，其他列也不會亂掉
+    app.only_reject_var.set(False)
+    app.overrides.clear()
+    app._apply()
+    app._sort = ("", False)
+    app._sort_by("fwhm")
+    app._sort_by("result")
+    app._sort_by("result")
+    before = tree.get_children()
+    tree.selection_set(before[-2])
+    app._set_override("keep")
+    moved = tree.get_children()
+    assert moved != before and [k for k in moved if k != before[-2]] == [k for k in before if k != before[-2]]
+    app._set_override(None)
+    assert tree.get_children() == before
+
+    # 剛改完門檻、還沒重新判定就按 K：別列的結果也變了，清單照樣要對
+    app.only_reject_var.set(True)
+    app.method_var.set("keep_best")
+    app.keep_best_var.set(50)
+    tree.selection_set(tree.get_children()[0])
+    app._set_override("keep")
+    assert len(tree.get_children()) > 3
+    same_as_refilled()
+
+
+def test_gui_override_refreshes_the_info_page(tmp_path: Path, make_app):
+    """留在同一張時，右邊的「資訊」也要換成新的判定。"""
+    make_session(tmp_path, n_good=4)
+    app = _measured(make_app, tmp_path)
+    app.pane_var.set("info")
+
+    def info() -> str:
+        # 照片也要讀完：剛讀完時會順便更新資訊頁，按鍵之後沒更新就看不出來
+        app.root.update()
+        _pump(app.root, lambda: app._preview_job is None and app._preview_name in app._previews)
+        app.root.update()
+        return app.info_text.get("1.0", "end")
+
+    app.tree.selection_set(app.tree.get_children()[-1])
+    assert "手動" not in info()
+    app._set_override("reject")
+    assert "手動淘汰" in info()
+    app.only_reject_var.set(True)
+    app.tree.selection_set(app.tree.get_children())
+    assert "手動保留" not in info()
+    app._set_override("keep")  # 清單空了：右邊還留著剛才那一張，判定要是新的
+    assert not app.tree.get_children() and "手動保留" in info()
+
+
+def test_gui_report_is_written_a_moment_later(tmp_path: Path, make_app, monkeypatch):
+    """連按 K／X 時不要每按一次就寫一次檔：晚一點寫，中間按的合成一次。"""
+    from astro_light_selector import gui
+    from astro_light_selector.report import read_overrides
+
+    make_session(tmp_path)
+    app = _measured(make_app, tmp_path)
+    writes, write_csv = [], gui.write_csv
+    monkeypatch.setattr(gui, "write_csv", lambda *a, **k: (writes.append(1), write_csv(*a, **k)))
+    monkeypatch.setattr(app, "REPORT_DELAY_MS", 300, raising=False)
+    keys = app.tree.get_children()[:3]
+    app.tree.selection_set(keys[0])
+    for _ in keys:
+        _key(app, "reject")
+    assert not writes
+    _pump(app.root, lambda: writes)
+    assert read_overrides(tmp_path / gui.REPORT_NAME) == dict.fromkeys(keys, "reject")
+    end = time.monotonic() + 0.6
+    _pump(app.root, lambda: time.monotonic() > end)
+    assert len(writes) == 1
+
+    # 一直按、都沒停手也會寫，不會一直往後延：程式當掉時最多少記最後這一下子
+    writes.clear()
+    app.tree.selection_set(keys[0])
+    end = time.monotonic() + 5
+    while not writes and time.monotonic() < end:
+        app._set_override("keep")
+        app.root.update()
+        time.sleep(0.02)
+    assert writes and read_overrides(tmp_path / gui.REPORT_NAME)[keys[0]] == "keep"
+
+
+def test_gui_late_report_is_never_lost(tmp_path: Path, make_app, monkeypatch):
+    """還沒寫進報表的手動決定：換資料夾、搬檔、還原、整理、關閉之前一定先寫，也不會寫到別的資料夾去。"""
+    from astro_light_selector import gui
+    from astro_light_selector.report import read_overrides
+
+    lights, other = tmp_path / "lights", tmp_path / "other"
+    make_session(lights)
+    make_session(other)
+    app = _measured(make_app, lights)
+    monkeypatch.setattr(app, "REPORT_DELAY_MS", 3_600_000, raising=False)  # 測試期間不會自己寫
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, msg: False)  # 每個確認視窗都按「否」
+    key = app.tree.get_children()[2]
+
+    def saved() -> dict[str, str]:
+        return read_overrides(lights / gui.REPORT_NAME)
+
+    def change() -> dict[str, str]:
+        app.tree.selection_set(key)
+        app._set_override(None if key in app.overrides else "reject")
+        assert saved() != app.overrides  # 還沒寫
+        return dict(app.overrides)
+
+    for action in (app._move, app._restore, app._organize, app._undo_organize, app._load_report,
+                   lambda: app.recursive_var.set(not app.recursive_var.get()), lambda: app.open_folder(lights)):
+        now = change()
+        action()
+        assert saved() == now == app.overrides
+
+    now = change()
+    app.open_folder(other)
+    assert saved() == now and not app.overrides
+    assert not (other / gui.REPORT_NAME).exists() and app._report_job is None
+    app.open_folder(lights)
+    now = change()
+    app.close()
+    assert saved() == now and app._report_job is None
+
+
+@pytest.mark.parametrize("bad", [5, "文字", [1], {"a": [1]}, None], ids=repr)
+def test_gui_opens_with_damaged_settings(bad, tmp_path: Path, make_app, isolated_settings: Path):
+    """設定檔裡的值型別不對（手動改過、壞掉）：照預設值開，資料夾也開得了，之後存得回正常的值。"""
+    import json
+
+    from astro_light_selector.grouping import DEFAULT_GROUP_KEYS, EXPOSURE_TOLERANCE
+    from astro_light_selector.organize import DEFAULT_ORGANIZE_KEYS
+    from astro_light_selector.scoring import DEFAULT_WEIGHTS
+
+    path = isolated_settings / "settings.json"
+    keys = ("weights", "panel", "organize_keys", "reject_dirs", "threshold", "group_keys", "preview_pane",
+            "hist_stretch", "hist_channels", "field_mode", "field_view", "panel_width", "update", "check_updates",
+            "language")
+    # 5 秒是正常的曝光誤差，其他的才算型別不對
+    path.write_text(json.dumps({**dict.fromkeys(keys, bad), "exposure_tolerance": "很多" if bad == 5 else bad}),
+                    encoding="utf-8")
+    app = make_app(tmp_path)
+    assert app._folder() == tmp_path and app.reject_var.get() == ""
+    assert app.exposure_tol_var.get() == EXPOSURE_TOLERANCE
+    assert {m: v.get() / 100 for m, v in app.weight_vars.items()} == pytest.approx(DEFAULT_WEIGHTS)
+    assert app._organize_keys() == tuple(DEFAULT_ORGANIZE_KEYS)
+    assert set(app._group_keys()) == (set() if bad == [1] else set(DEFAULT_GROUP_KEYS))
+    assert app.method_var.get() == "auto" and app.pass_var.get() == 80
+    assert (app.pane_var.get(), app.hist_stretch_var.get(), app.hist_channel_var.get(), app.field_mode_var.get(),
+            app.field_view_var.get()) == ("preview", "stretched", "rgb", "single", "grid")
+    app._set_reject(tmp_path / "out")
+    saved = json.loads(path.read_text(encoding="utf-8"))["reject_dirs"]
+    assert saved[str(tmp_path.resolve())] == str(tmp_path / "out")
+
+
+def test_gui_keeps_the_good_part_of_damaged_settings(tmp_path: Path, make_app, isolated_settings: Path):
+    """一組設定裡只有幾個值壞掉：壞的用預設值，好的照用。"""
+    import json
+
+    (isolated_settings / "settings.json").write_text(json.dumps({
+        "weights": {"fwhm": None, "n_stars": "很多", "background": 40}, "exposure_tolerance": 10,
+        "reject_dirs": {str(tmp_path.resolve()): 5}, "organize_keys": ["filter", 3], "panel": {"weights": False},
+    }), encoding="utf-8")
+    app = make_app(tmp_path)
+    assert {m: app.weight_vars[m].get() for m in ("fwhm", "n_stars", "background")} == {
+        "fwhm": 35, "n_stars": 20, "background": 40}
+    assert app.exposure_tol_var.get() == 10 and app.reject_var.get() == ""
+    assert app._organize_keys() == ("filter",) and app.panel_state == {"weights": False}
+
+
+def test_main_ignores_a_damaged_language(monkeypatch, isolated_settings: Path):
+    """設定檔裡的語言不是文字：用預設語言，不會一打開就當掉。"""
+    from astro_light_selector import gui, i18n, settings
+
+    class Reached(Exception):
+        pass
+
+    def stop() -> None:
+        raise Reached  # 只測到讀完語言為止：測試裡 Tk 只能建一次，不能真的開第二個視窗
+
+    monkeypatch.setattr(gui, "enable_dpi_awareness", stop)
+    for saved, expected in ((["en"], i18n.DEFAULT_LANGUAGE), ({"a": 1}, i18n.DEFAULT_LANGUAGE),
+                            (5, i18n.DEFAULT_LANGUAGE), ("法文", i18n.DEFAULT_LANGUAGE), ("en", "en")):
+        settings.save_settings(language=saved)
+        with pytest.raises(Reached):
+            gui.main([])
+        assert i18n.get_language() == expected
